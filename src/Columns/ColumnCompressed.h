@@ -134,7 +134,6 @@ public:
     void updatePermutation(IColumn::PermutationSortDirection, IColumn::PermutationSortStability,
                         size_t, int, Permutation &, EqualRanges &) const override { throwMustBeDecompressed(); }
     ColumnPtr replicate(OffsetsView) const override { throwMustBeDecompressed(); }
-    VectorWithMemoryTracking<MutableColumnPtr> scatter(size_t, SelectorView) const override { throwMustBeDecompressed(); }
     void gather(ColumnGathererStream &) override { throwMustBeDecompressed(); }
     void getExtremes(Field &, Field &, size_t, size_t) const override { throwMustBeDecompressed(); }
     size_t byteSizeAt(size_t) const override { throwMustBeDecompressed(); }
@@ -148,6 +147,15 @@ public:
     void fixDynamicStructure() override { throwMustBeDecompressed(); }
 
 protected:
+    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SelectorView, std::span<const size_t>) const override
+    {
+        throwMustBeDecompressed();
+    }
+    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SmallSelectorView, std::span<const size_t>) const override
+    {
+        throwMustBeDecompressed();
+    }
+
     size_t rows;
     size_t bytes;
 

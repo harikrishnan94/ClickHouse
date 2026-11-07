@@ -218,7 +218,6 @@ public:
         throwInapplicable();
     }
     ColumnPtr replicate(OffsetsView) const override { throwInapplicable(); }
-    VectorWithMemoryTracking<MutableColumnPtr> scatter(size_t, SelectorView) const override { throwInapplicable(); }
     void gather(ColumnGathererStream &) override { throwInapplicable(); }
     void getExtremes(Field &, Field &, size_t, size_t) const override { throwInapplicable(); }
     size_t byteSizeAt(size_t) const override { throwInapplicable(); }
@@ -230,6 +229,16 @@ public:
     void takeExactDynamicStructureFrom(const IColumn &) override { throwInapplicable(); }
     void chooseDynamicStructureForMerge(const VectorWithMemoryTracking<ColumnPtr> &, std::optional<size_t>) override { throwInapplicable(); }
     void fixDynamicStructure() override { throwInapplicable(); }
+
+protected:
+    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SelectorView, std::span<const size_t>) const override
+    {
+        throwInapplicable();
+    }
+    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SmallSelectorView, std::span<const size_t>) const override
+    {
+        throwInapplicable();
+    }
 
 private:
     /// Compressed and serialized representation of the wrapped column.
