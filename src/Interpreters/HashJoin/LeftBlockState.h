@@ -2,31 +2,32 @@
 
 #include <Interpreters/HashJoin/AddedColumns.h>
 #include <Common/PODArray.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 #include <memory>
 #include <optional>
-#include <Common/VectorWithMemoryTracking.h>
 
 namespace DB::JoinProbe
 {
 
-/// What the key search found for one left row in one ON disjunct: 0 if the key is not there, is NULL, or the ON section
+/// What the key search found for one left row in one `ON` disjunct: 0 if the key is not there, is `NULL`, or the `ON` section
 /// masks the row out. Otherwise the `RowRef` word (`MapsOne`), the `RowRefList` word (`MapsAll`), the address of the key's
 /// `SortedLookupVectorBase` (`MapsAsof`), or 1 (`MapsSet`).
 using MatchWord = UInt64;
 
-/// What the probe of one left block keeps for one ON disjunct: its key columns, and what the key searches build from them.
+/// What the probe of one left block keeps for one `ON` disjunct: its key columns, and what the key searches build from them.
 struct DisjunctState
 {
     /// The key columns of the disjunct, made from the whole source block.
     JoinOnKeyColumns columns;
-    /// See `keptKeyGetter`. A kept getter may cache cells of the table that the disjunct probes, as the `LowCardinality`
-    /// getter does per dictionary index. That is safe for the whole block. The probe never changes the table: its build has
-    /// finished, or the probe holds the `Join` engine's read lock. And a key always has its cell in that table.
+    /// See `keptKeyGetter`.
     std::shared_ptr<void> key_getter;
     /// See `skipBytesOf`.
     std::optional<const UInt8 *> skip;
     IColumn::Filter skip_buffer;
+    /// See `PrepareKeysFn`.
+    const void * ready_keys = nullptr;
+    PODArray<UInt64> ready_keys_buffer;
 };
 
 /// Everything the probe of one left block keeps or works in, except the block and the outputs that go to
@@ -49,7 +50,7 @@ struct LeftBlockState
 
     /// The work of the two-step paths for the current batch, over all disjuncts. Only their capacity lasts across the calls
     /// of the block, except for the match words and key offsets of `looked_up`.
-    /// The match words of the batch (`JoinRightColumnsData::match_words`).
+    /// Each disjunct occupies `JoinRightColumnsData::words_stride` consecutive match words.
     PaddedPODArray<MatchWord> match_words;
     /// For a join with an additional filter and a used flag per key: the cell offset of the key of each row of the batch.
     PODArray<size_t> key_offsets;
@@ -58,8 +59,7 @@ struct LeftBlockState
     /// With an additional filter: the pairs that match on the keys, and the end offset of the pairs of each left row.
     PODArray<UInt64> selected_rows;
     IColumn::Offsets row_replicate_offset;
-    /// With several disjuncts: the right rows that one disjunct of a left row added. `addFoundRowAll` empties it for each
-    /// disjunct of each row, and the later disjuncts of the row skip these rows.
+    /// With several disjuncts: the right rows that one disjunct of a left row added, so later disjuncts of the row skip them.
     PODArray<UInt64> new_known_rows;
 };
 

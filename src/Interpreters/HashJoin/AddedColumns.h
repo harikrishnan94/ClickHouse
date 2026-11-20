@@ -39,18 +39,21 @@ struct JoinOnKeyColumns
     JoinOnKeyColumns(
         const ScatteredBlock & block, const Names & key_names_, const String & cond_column_name, bool keep_lowcardinality = false);
 
-    /// A row with a NULL key and a row filtered out by the ON-section mask have the same
-    /// effect - the row matches nothing - so the probe loop needs a single skip byte per
-    /// row instead of two checks. Returns the skip bytes (indexed by source-block row,
-    /// 1 = skip). Without an ON-section condition it returns the null map itself, with no
-    /// copy, or nullptr when the keys are not nullable either: then no row is skipped.
-    /// With a condition it fills `buffer` with the merged null-and-mask bytes of every
-    /// row of the block.
+    /// Returns per-row skip bytes (1 = `NULL` key or masked out by `ON`), or `nullptr` when no row can be skipped.
+    /// Without an `ON` condition, returns the null map directly; otherwise fills `buffer` with the bytes of every row of
+    /// the block.
     const UInt8 * buildRowSkipData(IColumn::Filter & buffer) const;
 };
 
-/// `JoinOnKeyColumns::buildRowSkipData` for the given NULL key map and ON-section mask.
+/// `JoinOnKeyColumns::buildRowSkipData` for the given `NULL` key map and `ON` mask.
 const UInt8 * buildRowSkipData(ConstNullMapPtr null_map, const JoinCommon::JoinMask & mask, IColumn::Filter & buffer);
+
+enum class ProbeOutput : UInt8
+{
+    Default,
+    FilteredOffsets, /// Left rows are selected via 0/1 `offsets_to_replicate` rather than `matched_rows`.
+    Selected, /// Left row indexes and right refs are paired in completion order.
+};
 
 struct LazyOutput
 {
@@ -76,6 +79,7 @@ struct LazyOutput
 
     bool join_data_sorted = false;
     bool output_by_row_list = false;
+    ProbeOutput probe_output = ProbeOutput::Default;
 
     ColumnAccessIndexes output_access_indexes;
     std::optional<size_t> row_store_row_length;
@@ -154,6 +158,8 @@ public:
         , additional_filter_required_rhs_pos(additional_filter_required_rhs_pos_)
         , rows_to_add(left_block_.rows())
         , enable_prefetch(join.enableSoftwarePrefetch())
+        , amac_mode(join.getTableJoin().hashJoinAmacMode())
+        , allow_reordering(!is_join_get_ && !join.preservesLeftBlockOrder())
         , is_join_get(is_join_get_)
     {
         size_t num_columns_to_add = block_with_columns_to_add.columns();
@@ -229,11 +235,9 @@ public:
     }
 
 #ifndef NDEBUG
-    /// Checks that the columns of the stored block of `ref_word` fit the added columns.
     void checkColumnsOfRef(UInt64 ref_word)
     {
-        /// `ref_word` may be an inline single ref or a list word (pointer + count); firstWord yields
-        /// the head ref of either, whose block is valid for the column-structure assertion.
+        /// `firstWord` extracts the head `RowRef` from either an inline ref or a list word.
         checkColumns(*lazy_output.stored_columns[refWordBlockNo(RowRefList::fromWord(ref_word).firstWord())]);
     }
 #endif
@@ -254,11 +258,13 @@ public:
     size_t rows_to_add;
     bool need_filter = false;
     bool enable_prefetch = true;
+    HashJoinAmacMode amac_mode;
+    bool allow_reordering;
 
     MutableColumns columns;
     IColumn::Offsets offsets_to_replicate;
     IColumn::Filter filter;
-    /// For every row with a match, if we set filter[row] = 1, we also add this row to `matched_rows` for faster ScatteredBlock::filter().
+    /// Left row positions in output order. `ProbeOutput::Selected` may permute them.
     IColumn::Offsets matched_rows;
 
     /// for lazy

@@ -8,7 +8,6 @@
 #include <concepts>
 #include <memory>
 
-/// What a lookup method of the hash join probe implements, and the arguments of a key search.
 namespace DB::JoinProbe
 {
 
@@ -46,6 +45,7 @@ struct FindKeysArgs
     MatchWord * words = nullptr;
     size_t * key_offsets = nullptr;
     size_t max_output_rows = 0;
+    const UInt8 * used_flags = nullptr;
 
     [[nodiscard]] const JoinOnKeyColumns & keys() const
     {
@@ -56,24 +56,27 @@ struct FindKeysArgs
 /// Returns how many rows it visited: `rows.size`, unless the row limit stopped it.
 using FindKeysFn = size_t (*)(const FindKeysArgs &);
 
-/// A lookup method has a `run` that visits every row of `args.rows`, finds its key, and calls `on_row(i, ind, find_result)`
-/// for the position `i` and the block row `ind`. `on_row` may return false to stop after that row. `run` returns how many
-/// rows it visited. A row with a NULL key, or one that the ON-section mask filters out, gets a result that is not found;
-/// `fast_path` assumes there is no such row.
-/// `retires_rows_in_order`: whether the method calls `on_row` in increasing `i`. The single pass adds the output in row
-/// order, and the row limit of `findKeys` counts it in row order.
+template <typename KeyGetter>
+concept BuildsKeys = detail::PacksKeysIntoBlob<KeyGetter> || PreparedKeyGetter<KeyGetter>;
+
+/// Builds the keys of `args.rows` as an array of the map's key type and sets `args.disjunct.ready_keys` to it, valid until
+/// the next prepare step on `args.disjunct`. The key of a row with a `NULL` key or masked out by `ON` is unspecified.
+using PrepareKeysFn = void (*)(const FindKeysArgs & args);
+
+/// `run` visits every row of `args.rows`, finds its key, and calls `on_row(i, ind, find_result)` for position `i` and block
+/// row `ind`. `on_row` may return `false` to stop after that row; `run` returns how many rows it visited. Rows with a `NULL`
+/// key or masked out by `ON` get a not-found result (`fast_path` assumes there is none). `retires_rows_in_order` says whether
+/// `run` calls `on_row` in increasing `i`; only such a method gets the row-limit modes of `findKeys`.
 template <typename Lookup>
 concept LookupMethod = requires(const FindKeysArgs & args)
 {
     { Lookup::retires_rows_in_order } -> std::convertible_to<bool>;
-    /// Whether the method has a `run` for this key type and map.
     { Lookup::template supports<HashJoin::Type::key64, HashJoin::MapsOne> } -> std::convertible_to<bool>;
     {
         Lookup::template run<HashJoin::Type::key64, HashJoin::MapsOne, true, false>(args, [](size_t, size_t, const auto &) { })
     } -> std::same_as<size_t>;
 };
 
-/// Not inlined: it runs once per block and disjunct, so one copy serves every key search of the key getter type.
 template <typename KeyGetter, bool is_asof_join>
 NO_INLINE std::shared_ptr<void> makeKeyGetter(const FindKeysArgs & args)
 {
@@ -86,13 +89,6 @@ inline constexpr bool is_low_cardinality_join_key_getter = false;
 template <typename BaseMethod, typename Mapped>
 inline constexpr bool is_low_cardinality_join_key_getter<LowCardinalityKeyGetterForJoin<BaseMethod, Mapped>> = true;
 
-/// The key getters that hold state for the rows of a block: the keys that `HashMethodKeysFixed` packed, the buffers of a
-/// getter that builds the keys of many rows at once (`PreparedJoinKeys`), and the lookup cache of a LowCardinality key. Every
-/// other key getter only points into the key columns.
-template <typename KeyGetter>
-constexpr bool key_getter_holds_block_state
-    = detail::PacksKeysIntoBlob<KeyGetter> || PreparedKeyGetter<KeyGetter> || is_low_cardinality_join_key_getter<KeyGetter>;
-
 /// All batches of one disjunct share this getter. Every consumer must use the same
 /// `KeyGetterForType<TYPE, const JoinMapOf<TYPE, Maps>>::Type`.
 template <typename KeyGetter, bool is_asof_join>
@@ -104,9 +100,8 @@ ALWAYS_INLINE KeyGetter & keptKeyGetter(const FindKeysArgs & args)
     return *static_cast<KeyGetter *>(kept.get());
 }
 
-/// The skip bytes of the disjunct of `args` for every row of the block, or null when no row is skipped (see
-/// `JoinOnKeyColumns::buildRowSkipData`). The first search that reads them builds them. The later searches of the block
-/// read the same bytes.
+/// Per-row skip bytes of `args.disjunct` for the whole block, or `nullptr` when no row is skipped (see
+/// `JoinOnKeyColumns::buildRowSkipData`), built on first use and reused across batches.
 inline const UInt8 * skipBytesOf(const FindKeysArgs & args)
 {
     DisjunctState & disjunct = args.disjunct;
@@ -115,23 +110,17 @@ inline const UInt8 * skipBytesOf(const FindKeysArgs & args)
     return *disjunct.skip;
 }
 
-/// The key getter of a key search. A getter that holds state for the rows of a block (`key_getter_holds_block_state`) is
-/// the kept one (`keptKeyGetter`), returned by reference. Any other getter is built for this search and returned by value.
+/// Returns `keptKeyGetter` by reference for stateful getters, or a fresh getter by value otherwise.
 template <typename KeyGetter, bool is_asof_join>
 ALWAYS_INLINE decltype(auto) keyGetterOf(const FindKeysArgs & args)
 {
-    /// The block is searched in batches. A new getter would pack the keys of the block, or fill its buffers or its cache,
-    /// again for every batch.
-    if constexpr (key_getter_holds_block_state<KeyGetter>)
+    if constexpr (BuildsKeys<KeyGetter> || is_low_cardinality_join_key_getter<KeyGetter>)
         return keptKeyGetter<KeyGetter, is_asof_join>(args);
-    /// By value: the stores in the search loop could make the loop reload a getter that it reads through a reference.
     else
         return createJoinKeyGetter<KeyGetter, is_asof_join>(args.keys().key_columns, args.table.keySizes(), args.table.keyRange());
 }
 
-/// Returns the `findKeys` of `key_type` that searches with `Lookup`, or null if `Lookup` has none: for a key type that it
-/// does not support, or for a mode that stops at the row limit when `Lookup` does not retire rows in order. Defined in
-/// `FindKeys.h`. Each lookup method declares the instances of its maps `extern` and instantiates them in one file per map.
+/// Returns `findKeys` for `key_type` and `Lookup`, or `nullptr` when `Lookup` does not support `key_type` or `mode`.
 template <typename Maps, LookupMethod Lookup>
 FindKeysFn selectFindKeys(HashJoin::Type key_type, FindKeysMode mode, bool fast_path);
 

@@ -260,6 +260,9 @@ public:
     /// only when `canPreserveLeftBlockOrder` is true.
     virtual void keepLeftPipelineInOrder() {}
 
+    /// Lets `joinBlock` emit rows out of left-input order; filled joins and `joinGet` keep input order.
+    virtual void allowLeftRowsReordering() {}
+
     /// Called by `FillingRightJoinSideTransform` after all data is inserted in join.
     virtual void onBuildPhaseFinish() { }
 
