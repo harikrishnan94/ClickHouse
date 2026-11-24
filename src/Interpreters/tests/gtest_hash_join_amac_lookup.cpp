@@ -154,6 +154,7 @@ ColumnWithTypeAndName stringColumn(const String & name, const std::vector<UInt64
     return {std::move(column), std::make_shared<DataTypeString>(), name};
 }
 
+/// Id 0 maps to the zero key, except for `FixedString` and `hashed`, whose maps have no reachable zero key.
 ColumnsWithTypeAndName keyColumns(KeyShape shape, const std::vector<UInt64> & ids)
 {
     switch (shape)
@@ -213,20 +214,36 @@ ColumnWithTypeAndName asofColumn(const std::vector<UInt64> & ids)
     return numberColumn<UInt32>("t", ids, [](UInt64 id) { return id % 100; });
 }
 
+constexpr std::array<size_t, 5> partition_bits_to_test{0, 1, 8, 9, 10};
+
 template <typename Maps>
-std::unique_ptr<HashJoinTable> createTable(const KeyClass & key_class, bool two_level)
+std::unique_ptr<HashJoinTable> createTable(const KeyClass & key_class, size_t partition_bits)
 {
     Sizes key_sizes = key_class.key_sizes;
     if constexpr (is_asof<Maps>)
         key_sizes.push_back(sizeof(UInt32));
-    return std::make_unique<HashJoinTable>(
+    auto table = std::make_unique<HashJoinTable>(
         key_class.type,
         key_sizes,
         JoinOf<Maps>::kind,
         JoinOf<Maps>::strictness,
         JoinOf<Maps>::maps_kind,
-        two_level ? HashJoinBuildLayout::twoLevel(1) : HashJoinBuildLayout::oneBucket(1),
+        partition_bits ? HashJoinBuildLayout::parallelLayout(1) : HashJoinBuildLayout::serialLayout(1),
         /*robin_hood_allowed=*/true);
+    if (partition_bits)
+        table->usePartitions(partition_bits);
+    return table;
+}
+
+template <HashJoin::Type TYPE, typename Maps, typename Key>
+size_t hashOfKey(const HashJoinTable & table, const Key & key)
+{
+    return table.visitForm<TYPE, Maps>([&](const auto & form) -> size_t { return form.hash(key); });
+}
+
+size_t partitionOfHash(size_t hash, size_t partition_bits)
+{
+    return partition_bits ? (hash >> (32 - partition_bits)) & ((1uz << partition_bits) - 1) : 0;
 }
 
 template <typename Maps>
@@ -249,7 +266,7 @@ void fillAndFreeze(HashJoinTable & table, const KeyClass & key_class, const std:
         .asof_inequality = ASOFJoinInequality::GreaterOrEquals};
     table.insert<Maps>(
         settings, {key_columns, selector, /*stored_block_no=*/0, /*null_map=*/nullptr, join_mask}, /*stream=*/0, [](size_t) {});
-    table.freezeForProbing();
+    table.freezeForProbing(/*bytes_per_key_outside_table=*/0);
 }
 
 template <typename Maps>
@@ -341,7 +358,7 @@ void expectRingFindsWhatPrefetchingLookupFinds(
     const HashJoinTable & table, DisjunctState & keys, const std::vector<UInt8> & found, ProbeRows rows, size_t base, bool fast_path)
 {
     const FindKeysMode mode = rows.rows ? FindKeysMode::WordsOfRowList : FindKeysMode::Words;
-    const bool robin_hood = table.bucketsAreRobinHood();
+    const bool robin_hood = table.partitionsAreRobinHood();
     const FindKeysFn in_row_order = selectFindKeys<Maps, PrefetchingLookup>(table.type(), mode, fast_path);
     const FindKeysFn ring = robin_hood
         ? selectFindKeys<Maps, AmacLookup<true>>(table.type(), mode, fast_path)
@@ -431,11 +448,11 @@ std::vector<UInt64> probeIds(HitRate hit_rate)
 }
 
 template <typename Maps>
-void checkKeyClass(const KeyClass & key_class, bool two_level, bool with_zero_id, bool reduced)
+void checkKeyClass(const KeyClass & key_class, size_t partition_bits, bool with_zero_id, bool reduced)
 {
-    SCOPED_TRACE(fmt::format("{}, two_level {}, with_zero_id {}", key_class.name, two_level, with_zero_id));
+    SCOPED_TRACE(fmt::format("{}, partition_bits {}, with_zero_id {}", key_class.name, partition_bits, with_zero_id));
 
-    auto table = createTable<Maps>(key_class, two_level);
+    auto table = createTable<Maps>(key_class, partition_bits);
     fillAndFreeze<Maps>(*table, key_class, buildIds(with_zero_id));
     ASSERT_EQ(table->keys(), num_keys + with_zero_id);
 
@@ -514,11 +531,11 @@ void checkKeyClass(const KeyClass & key_class, bool two_level, bool with_zero_id
 }
 
 template <typename Maps>
-void checkRowsOutsideTheRing(const KeyClass & key_class, bool two_level, bool with_zero_id)
+void checkRowsOutsideTheRing(const KeyClass & key_class, size_t partition_bits, bool with_zero_id)
 {
-    SCOPED_TRACE(fmt::format("{}, two_level {}, with_zero_id {}", key_class.name, two_level, with_zero_id));
+    SCOPED_TRACE(fmt::format("{}, partition_bits {}, with_zero_id {}", key_class.name, partition_bits, with_zero_id));
 
-    auto table = createTable<Maps>(key_class, two_level);
+    auto table = createTable<Maps>(key_class, partition_bits);
     fillAndFreeze<Maps>(*table, key_class, buildIds(with_zero_id));
     const auto has_key = [&](UInt64 id) -> bool { return id == 0 ? with_zero_id : id % 2 == 0; };
     const auto range = [](size_t rows) -> ProbeRows { return {.first = first_row, .rows = nullptr, .size = rows}; };
@@ -559,6 +576,16 @@ class HashJoinAmacLookup : public ::testing::Test
 
 using AllMaps = ::testing::Types<HashJoin::MapsOne, HashJoin::MapsAll, HashJoin::MapsAsof, HashJoin::MapsSet>;
 
+#define M(TYPE) \
+    static_assert(AmacLookup<false>::supports<HashJoin::Type::TYPE, HashJoin::MapsAll>); \
+    static_assert(AmacLookup<true>::supports<HashJoin::Type::TYPE, HashJoin::MapsAll>);
+M(key32) M(key64) M(key_string) M(key_fixed_string) M(keys32) M(keys64) M(keys128) M(keys256) M(hashed) M(key_packed_string)
+#undef M
+static_assert(!AmacLookup<false>::supports<HashJoin::Type::key8, HashJoin::MapsAll>);
+static_assert(!AmacLookup<false>::supports<HashJoin::Type::key16, HashJoin::MapsAll>);
+static_assert(!AmacLookup<false>::supports<HashJoin::Type::range16_key32, HashJoin::MapsAll>);
+static_assert(!AmacLookup<false>::supports<HashJoin::Type::low_cardinality_key_string, HashJoin::MapsAll>);
+
 }
 
 TYPED_TEST_SUITE(HashJoinAmacLookup, AllMaps);
@@ -567,10 +594,10 @@ TYPED_TEST_SUITE(HashJoinAmacLookup, AllMaps);
 TYPED_TEST(HashJoinAmacLookup, FindsWhatPrefetchingLookupFinds)
 {
     for (const KeyClass & key_class : keyClasses())
-        for (const bool two_level : {false, true})
+        for (const size_t partition_bits : partition_bits_to_test)
         {
-            ASSERT_NO_FATAL_FAILURE(checkKeyClass<TypeParam>(key_class, two_level, /*with_zero_id=*/true, /*reduced=*/false));
-            ASSERT_NO_FATAL_FAILURE(checkKeyClass<TypeParam>(key_class, two_level, /*with_zero_id=*/false, /*reduced=*/true));
+            ASSERT_NO_FATAL_FAILURE(checkKeyClass<TypeParam>(key_class, partition_bits, /*with_zero_id=*/true, /*reduced=*/false));
+            ASSERT_NO_FATAL_FAILURE(checkKeyClass<TypeParam>(key_class, partition_bits, /*with_zero_id=*/false, /*reduced=*/true));
         }
 }
 
@@ -578,55 +605,56 @@ TYPED_TEST(HashJoinAmacLookup, RowsOutsideTheRing)
 {
     for (const HashJoin::Type type :
          {HashJoin::Type::key64, HashJoin::Type::key_string, HashJoin::Type::keys128, HashJoin::Type::key_packed_string})
-        for (const bool two_level : {false, true})
+        for (const size_t partition_bits : partition_bits_to_test)
             for (const bool with_zero_id : {false, true})
-                ASSERT_NO_FATAL_FAILURE(checkRowsOutsideTheRing<TypeParam>(keyClass(type), two_level, with_zero_id));
+                ASSERT_NO_FATAL_FAILURE(checkRowsOutsideTheRing<TypeParam>(keyClass(type), partition_bits, with_zero_id));
 }
 
 
 namespace
 {
 
-template <HashJoin::Type TYPE>
-void checkWalkPastTheEndOfTheBuffer(bool robin_hood)
+void checkWalkPastTheEndOfTheBuffer(size_t partition_bits, bool robin_hood)
 {
+    constexpr auto TYPE = HashJoin::Type::key64;
     using Maps = HashJoin::MapsOne;
-    using Map = JoinMapOf<TYPE, Maps>;
-    const size_t bucket = robin_hood ? 42 : Map::NUM_BUCKETS - 1;
+    const size_t num_partitions = 1uz << partition_bits;
+    const size_t partition = robin_hood ? 42 : num_partitions - 1;
     const size_t cells = robin_hood ? 1uz << 16 : 256;
     const size_t first_home_cell = cells - (robin_hood ? 32uz : 10uz);
     constexpr size_t keys_of_each_kind = 100;
 
-    const KeyClass & key_class = keyClass(HashJoin::Type::key64);
-    auto table = createTable<Maps>(key_class, /*two_level=*/Map::NUM_BUCKETS > 1);
-    const Map & map = table->template mapOf<TYPE, Maps>();
+    const KeyClass & key_class = keyClass(TYPE);
+    auto table = createTable<Maps>(key_class, partition_bits);
 
     std::vector<UInt64> present;
     std::vector<UInt64> absent;
     for (UInt64 id = 1; absent.size() < keys_of_each_kind; ++id)
     {
-        const size_t hash = map.hash(id);
-        if (Map::getBucketFromHash(hash) != bucket || (hash & (cells - 1)) < first_home_cell)
+        const size_t hash = hashOfKey<TYPE, Maps>(*table, id);
+        if (partitionOfHash(hash, partition_bits) != partition || (hash & (cells - 1)) < first_home_cell)
             continue;
         (present.size() < keys_of_each_kind ? present : absent).push_back(id);
     }
     if (robin_hood)
-        table->reserve(Map::NUM_BUCKETS * (cells / 2 + 1));
+        table->setPartitionReserveOnFirstInsert(cells / 2 + 1);
+    else if (partition_bits)
+        table->setPartitionReserveOnFirstInsert(128);
     fillAndFreeze<Maps>(*table, key_class, present);
     if (robin_hood)
     {
-        ASSERT_TRUE(table->bucketsAreRobinHood());
+        ASSERT_TRUE(table->partitionsAreRobinHood());
         ASSERT_TRUE(table->shouldUseAmacLookup(HashJoinAmacMode::AUTO));
     }
 
-    const auto & bucket_cells = map.bucket_cells[bucket];
-    ASSERT_EQ(bucket_cells.mask + 1, cells) << "the cells of bucket " << bucket;
+    const auto desc = table->visitForm<TYPE, Maps>([&](const auto & form) { return form.desc(partition); });
+    ASSERT_EQ(desc.mask + 1, cells) << "the cells of partition " << partition;
     size_t keys_past_the_end = 0;
     for (const UInt64 id : present)
     {
-        const auto * cell = map.find(id);
+        const auto * cell = table->visitForm<TYPE, Maps>([&](const auto & form) { return form.find(id); });
         ASSERT_NE(cell, nullptr) << "id " << id;
-        keys_past_the_end += static_cast<size_t>(cell - bucket_cells.cells) < first_home_cell;
+        keys_past_the_end += static_cast<size_t>(cell - desc.cells) < first_home_cell;
     }
     ASSERT_GT(keys_past_the_end, 0u);
 
@@ -645,22 +673,21 @@ void checkWalkPastTheEndOfTheBuffer(bool robin_hood)
 }
 
 template <HashJoin::Type TYPE, typename Maps>
-void checkBucketsInRobinHoodMode()
+void checkPartitionsInRobinHoodMode()
 {
     using Map = JoinMapOf<TYPE, Maps>;
-    constexpr size_t cells_per_bucket = 1uz << 16;
-    constexpr size_t keys_per_bucket = cells_per_bucket * 7 / 10;
+    constexpr size_t partition_bits = 8;
+    constexpr size_t num_partitions = 1uz << partition_bits;
+    constexpr size_t cells_per_partition = 1uz << 16;
+    constexpr size_t keys_per_partition = cells_per_partition * 7 / 10;
     constexpr size_t absent_keys = 20000;
-    constexpr std::array<size_t, 4> filled_buckets{0, 85, 170, 255};
-    constexpr size_t keys_to_reserve = Map::NUM_BUCKETS * (cells_per_bucket / 2 + 1);
+    constexpr std::array<size_t, 4> filled_partitions{0, 85, 170, 255};
     constexpr bool string_key = std::is_same_v<typename Map::key_type, std::string_view>;
-    constexpr bool packed_string_key = TYPE == HashJoin::Type::two_level_key_packed_string;
+    constexpr bool packed_string_key = TYPE == HashJoin::Type::key_packed_string;
 
-    const KeyClass & key_class = keyClass(
-        packed_string_key ? HashJoin::Type::key_packed_string : string_key ? HashJoin::Type::key_string : HashJoin::Type::key64);
-    auto table = createTable<Maps>(key_class, /*two_level=*/true);
-    const Map & map = table->template mapOf<TYPE, Maps>();
-    const auto bucket_of = [&](UInt64 id) -> size_t
+    const KeyClass & key_class = keyClass(TYPE);
+    auto table = createTable<Maps>(key_class, partition_bits);
+    const auto partition_of = [&](UInt64 id) -> size_t
     {
         if constexpr (packed_string_key)
         {
@@ -668,41 +695,43 @@ void checkBucketsInRobinHoodMode()
             const std::string key = stringKeyOf(id);
             std::array<char, 16> padded{};
             std::copy(key.begin(), key.end(), padded.begin());
-            return Map::getBucketFromHash(map.hash(PackedStringJoinKey::build(padded.data(), key.size())));
+            return partitionOfHash(
+                hashOfKey<TYPE, Maps>(*table, PackedStringJoinKey::build(padded.data(), key.size())), partition_bits);
         }
         else if constexpr (string_key)
         {
             const std::string key = stringKeyOf(id);
-            return Map::getBucketFromHash(map.hash(std::string_view(key)));
+            return partitionOfHash(hashOfKey<TYPE, Maps>(*table, std::string_view(key)), partition_bits);
         }
         else
-            return Map::getBucketFromHash(map.hash(id));
+            return partitionOfHash(hashOfKey<TYPE, Maps>(*table, id), partition_bits);
     };
 
     std::vector<UInt64> present;
     std::vector<UInt64> absent;
-    std::array<size_t, Map::NUM_BUCKETS> keys_in_bucket{};
-    for (UInt64 id = 1; present.size() < filled_buckets.size() * keys_per_bucket || absent.size() < absent_keys; ++id)
+    std::array<size_t, num_partitions> keys_in_partition{};
+    for (UInt64 id = 1; present.size() < filled_partitions.size() * keys_per_partition || absent.size() < absent_keys; ++id)
     {
-        const size_t bucket = bucket_of(id);
-        if (std::ranges::find(filled_buckets, bucket) == filled_buckets.end())
+        const size_t partition = partition_of(id);
+        if (std::ranges::find(filled_partitions, partition) == filled_partitions.end())
             continue;
-        if (keys_in_bucket[bucket] < keys_per_bucket)
+        if (keys_in_partition[partition] < keys_per_partition)
         {
             present.push_back(id);
-            ++keys_in_bucket[bucket];
+            ++keys_in_partition[partition];
         }
         else if (absent.size() < absent_keys)
             absent.push_back(id);
     }
 
-    table->reserve(keys_to_reserve);
+    table->setPartitionReserveOnFirstInsert(cells_per_partition / 2 + 1);
     fillAndFreeze<Maps>(*table, key_class, present);
-    ASSERT_TRUE(map.robin_hood_buckets == Map::RobinHoodBuckets::All);
-    ASSERT_TRUE(table->bucketsAreRobinHood());
+    const auto & view = table->template partitionedView<TYPE, Maps>();
+    ASSERT_TRUE(view.isRobinHood());
+    ASSERT_TRUE(table->partitionsAreRobinHood());
     ASSERT_TRUE(table->shouldUseAmacLookup(HashJoinAmacMode::AUTO));
-    for (const size_t bucket : filled_buckets)
-        ASSERT_EQ(map.bucket_cells[bucket].mask + 1, cells_per_bucket) << "bucket " << bucket;
+    for (const size_t partition : filled_partitions)
+        ASSERT_EQ(view.desc(partition).mask + 1, cells_per_partition) << "partition " << partition;
 
     constexpr size_t rows_to_probe = 400000;
     std::vector<UInt64> ids(first_row + rows_to_probe);
@@ -737,29 +766,29 @@ void checkBucketsInRobinHoodMode()
 
 TEST(HashJoinAmacLookupWalk, GoesPastTheEndOfTheBuffer)
 {
-    ASSERT_NO_FATAL_FAILURE(checkWalkPastTheEndOfTheBuffer<HashJoin::Type::key64>(/*robin_hood=*/false));
-    ASSERT_NO_FATAL_FAILURE(checkWalkPastTheEndOfTheBuffer<HashJoin::Type::two_level_key64>(/*robin_hood=*/false));
+    for (const size_t partition_bits : partition_bits_to_test)
+        ASSERT_NO_FATAL_FAILURE(checkWalkPastTheEndOfTheBuffer(partition_bits, /*robin_hood=*/false));
 }
 
 TEST(HashJoinAmacLookupWalk, GoesPastTheEndOfTheBufferInRobinHoodMode)
 {
-    ASSERT_NO_FATAL_FAILURE(checkWalkPastTheEndOfTheBuffer<HashJoin::Type::two_level_key64>(/*robin_hood=*/true));
+    ASSERT_NO_FATAL_FAILURE(checkWalkPastTheEndOfTheBuffer(/*partition_bits=*/8, /*robin_hood=*/true));
 }
 
 
 TEST(HashJoinAmacLookupRobinHood, IntegerKeys)
 {
-    checkBucketsInRobinHoodMode<HashJoin::Type::two_level_key64, HashJoin::MapsOne>();
+    checkPartitionsInRobinHoodMode<HashJoin::Type::key64, HashJoin::MapsOne>();
 }
 
 TEST(HashJoinAmacLookupRobinHood, StringKeys)
 {
-    checkBucketsInRobinHoodMode<HashJoin::Type::two_level_key_string, HashJoin::MapsSet>();
+    checkPartitionsInRobinHoodMode<HashJoin::Type::key_string, HashJoin::MapsSet>();
 }
 
 TEST(HashJoinAmacLookupRobinHood, PackedStringKeys)
 {
-    checkBucketsInRobinHoodMode<HashJoin::Type::two_level_key_packed_string, HashJoin::MapsSet>();
+    checkPartitionsInRobinHoodMode<HashJoin::Type::key_packed_string, HashJoin::MapsSet>();
 }
 
 TEST(HashJoinAmacOutput, GathersInCompletionOrder)
