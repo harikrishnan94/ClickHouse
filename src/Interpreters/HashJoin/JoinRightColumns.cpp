@@ -104,7 +104,7 @@ ProbeRows rowsToProbe(const JoinRightColumnsData & data, size_t k)
 FindKeysFn ringFn(const JoinRightColumnsData & data, size_t k)
 {
     const auto & ring = k == 0 ? data.functions.find_keys_ring_first : data.functions.find_keys_ring_later;
-    return ring[data.tables[k]->bucketsAreRobinHood()];
+    return ring[data.tables[k]->partitionsAreRobinHood()];
 }
 
 size_t findKeysOfDisjunct(JoinRightColumnsData & data, size_t k)
