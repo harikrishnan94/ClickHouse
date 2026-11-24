@@ -8,6 +8,7 @@
 #include <Interpreters/TableJoin.h>
 #include <Interpreters/TemporaryDataOnDisk.h>
 #include <Common/FailPoint.h>
+#include <Common/MemoryTrackerUtils.h>
 #include <Common/SharedMutex.h>
 #include <Common/formatReadable.h>
 #include <Common/logger_useful.h>
@@ -514,13 +515,6 @@ void GraceHashJoin::initialize(const Block & sample_block)
 
 JoinResultPtr GraceHashJoin::joinBlock(Block block)
 {
-    /// Check if hash join post build optimizations could be performed.
-    if (hash_join && getNumBuckets() <= 1)
-    {
-        std::lock_guard lock(hash_join_mutex);
-        hash_join->runPostBuildPhase();
-    }
-
     if (block.rows() == 0)
         return hash_join->joinBlock(block);
 
@@ -840,6 +834,7 @@ IBlocksStreamPtr GraceHashJoin::getDelayedBlocks()
             addBlockToJoinImpl(std::move(block), JoinBuildContext::serial());
         }
         hash_join->onBuildPhaseFinish();
+        hash_join->finishBuild();
 
         /// The same hard cap as during the build phase, now that this bucket's hash table is complete.
         /// `join_overflow_mode = 'break'` keeps this bucket, the way `HashJoin` keeps the block that crossed
@@ -861,14 +856,34 @@ IBlocksStreamPtr GraceHashJoin::getDelayedBlocks()
 
 GraceHashJoin::InMemoryJoinPtr GraceHashJoin::makeInMemoryJoin(const String & bucket_id, size_t reserve_num)
 {
-    /// One bucket: 256 buckets of empty buffers would count against `max_bytes_before_external_join` and could make
-    /// Grace rehash past `grace_hash_join_max_buckets`. The inserts are serialized, but each build stream finds its
-    /// lists by its own id, so the join gets `max_threads` of them.
+    /// Inserts run under `hash_join_mutex`, but each build thread indexes its own stream up to `max_threads`.
     auto join = std::make_unique<HashJoin>(
-        table_join, right_sample_block, any_take_last_row, reserve_num, bucket_id, HashJoinBuildLayout::oneBucket(max_threads));
+        table_join, right_sample_block, any_take_last_row, reserve_num, bucket_id, HashJoinBuildLayout::serialLayout(max_threads));
     /// A bucket that outgrows memory is rebucketed, which reads its right blocks back out - and that
     /// can happen at any point, so these blocks are never dropped.
     join->keepRightBlocksForAnotherAlgorithm();
+    join->estimateKeysFromFirstBlock();
+    if (const auto hard_limit = getCurrentQueryHardLimit())
+        join->setWaitMemoryBound(*hard_limit / 2);
+
+    const auto & size_limits = table_join->sizeLimits();
+    if (size_limits.hasLimits())
+    {
+        SizeLimits wait_limits = size_limits;
+        if (!table_join->legacyJoinSizeLimitsTriggerSpilling())
+        {
+            const auto remaining = [](size_t limit, size_t used) -> size_t
+            {
+                if (!limit)
+                    return 0;
+                /// In `SizeLimits`, 0 disables the limit, so clamp an exhausted limit to 1.
+                return limit > used ? limit - used : 1;
+            };
+            wait_limits.max_rows = remaining(size_limits.max_rows, accounted_right_rows.load());
+            wait_limits.max_bytes = remaining(size_limits.max_bytes, accounted_right_bytes.load());
+        }
+        join->setWaitLimits(wait_limits);
+    }
     return join;
 }
 
@@ -897,6 +912,7 @@ void GraceHashJoin::repartitionCurrentBucket(size_t prev_keys_num, Block leftove
     /// `releaseJoinedBlocks` resets the join's data before it finishes allocating, so detach
     /// first: a throw must not leave `hash_join` pointing at a join whose data is gone.
     auto released_join = std::move(hash_join);
+    const bool build_was_finished = released_join->isBuildFinished();
     auto right_blocks = released_join->releaseJoinedBlocks(/* restructure */ false);
     released_join.reset();
 
@@ -930,6 +946,12 @@ void GraceHashJoin::repartitionCurrentBucket(size_t prev_keys_num, Block leftove
 
     if (leftover.rows() > 0)
         hash_join->addBlockToJoin(leftover, leftover.rows(), context.callerChecksLimits());
+
+    if (build_was_finished)
+    {
+        hash_join->onBuildPhaseFinish();
+        hash_join->finishBuild();
+    }
 }
 
 ProcessorMemoryStats GraceHashJoin::getMemoryStats() const
@@ -941,11 +963,12 @@ ProcessorMemoryStats GraceHashJoin::getMemoryStats() const
         return {};
 
     ProcessorMemoryStats res;
-    const auto bytes = hash_join->getTotalByteCount();
+    const size_t allocated_bytes = hash_join->getTotalByteCount();
     /// One split moves about half of the in-memory bucket to disk.
-    res.spillable_memory_bytes = bytes / 2;
-    /// Reserve for hash-table growth using the full bucket size.
-    res.need_reserved_memory_bytes = bytes * 3;
+    res.spillable_memory_bytes = allocated_bytes / 2;
+    /// Reserve 3x the projected bucket size for hash-table resize, plus the bytes not allocated yet.
+    const size_t projected_bytes = std::max(hash_join->getProjectedByteCount(), allocated_bytes);
+    res.need_reserved_memory_bytes = projected_bytes * 3 + (projected_bytes - allocated_bytes);
     return res;
 }
 
@@ -998,7 +1021,7 @@ void GraceHashJoin::addBlockToJoinImpl(Block block, JoinBuildContext context)
                 return;
         }
         auto prev_keys_num = hash_join->getTotalRowCount();
-        size_t pre_total_bytes = hash_join->getTotalByteCount();
+        size_t pre_total_bytes = hash_join->getProjectedByteCount();
 
         /// Pre-check: rehash when the in-memory bucket alone is already past half of the
         /// owner-supplied auto-spill cap. The inner `HashJoin::addBlockToJoin` grows its
@@ -1019,7 +1042,7 @@ void GraceHashJoin::addBlockToJoinImpl(Block block, JoinBuildContext context)
             hash_join->addBlockToJoin(current_block, current_block.rows(), context.callerChecksLimits());
             block_added = true;
             size_t hash_join_total_keys = hash_join->getTotalRowCount();
-            size_t hash_join_total_bytes = hash_join->getTotalByteCount();
+            size_t hash_join_total_bytes = hash_join->getProjectedByteCount();
             if (!hasMemoryOverflow(hash_join_total_keys, hash_join_total_bytes))
                 return;
         }
@@ -1050,10 +1073,15 @@ GraceHashJoin::Buckets GraceHashJoin::getCurrentBuckets() const
 
 void GraceHashJoin::onBuildPhaseFinish()
 {
+    std::lock_guard lock(hash_join_mutex);
     // It cannot be called concurrently with other IJoin methods
     if (!hash_join)
         return;
 
     hash_join->onBuildPhaseFinish();
+    hash_join->finishBuild();
+    /// Runtime filters apply to the whole left scan, so run post-build optimizations only for a single bucket.
+    if (getNumBuckets() <= 1)
+        hash_join->runPostBuildOptimizations();
 }
 }

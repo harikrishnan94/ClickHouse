@@ -41,7 +41,7 @@ struct Functions
 {
     FindKeysFn find_keys_first = nullptr;
     FindKeysFn find_keys_later = nullptr;
-    /// AMAC key searches (`AmacLookup.h`), indexed by `bucketsAreRobinHood`; `nullptr` if unsupported.
+    /// AMAC key searches (`AmacLookup.h`), indexed by `partitionsAreRobinHood`; `nullptr` if unsupported.
     FindKeysFn find_keys_ring_first[2]{};
     FindKeysFn find_keys_ring_later[2]{};
     /// Prepare step before an AMAC search (`PrepareKeys.h`); `nullptr` when keys are read directly from the column.
