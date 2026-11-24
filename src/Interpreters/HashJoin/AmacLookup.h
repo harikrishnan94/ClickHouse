@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Interpreters/HashJoin/AmacRing.h>
+#include <Interpreters/HashJoin/JoinPartitionView.h>
 #include <Interpreters/HashJoin/LookupMethod.h>
 #include <Common/Arena.h>
 #include <Common/HashTable/HashTable.h>
@@ -13,20 +14,9 @@
 #include <type_traits>
 #include <utility>
 
-/// The AMAC lookup method of the hash join probe: `amacRun` (`AmacRing.h`) drives a find policy that walks the cells of the
-/// `TwoLevelHashTable` maps of the join.
 namespace DB::JoinProbe
 {
 
-/// Whether `Cell` saves the hash of its key. The string-key cells do, and compare the saved hash before
-/// the key. Recomputing a string hash at every visit is expensive, so a ring over such cells keeps the
-/// hash in its slots. Every other cell ignores the hash argument of `keyEquals`, so its ring does not
-/// store the hash.
-template <typename Cell>
-constexpr bool cell_stores_hash = requires(const Cell & cell) { cell.saved_hash; };
-
-/// What `on_row` gets from the ring for a row whose key is in `cell`. A found and a missing key have two types, so that
-/// `isFound` is a constant where `on_row` tests it.
 template <typename Cell>
 struct AmacFound
 {
@@ -38,7 +28,6 @@ struct AmacFound
     [[nodiscard]] size_t getOffset() const { return offset; }
 };
 
-/// What `on_row` gets from the ring for a row whose key is not in the map, is `NULL`, or is masked out by `ON`.
 template <typename Cell>
 struct AmacNotFound
 {
@@ -51,63 +40,55 @@ template <typename KeyGetter, typename Map, bool robin_hood, bool fast_path, boo
 struct AmacFindPolicy
 {
     using Cell = typename Map::cell_type;
-    using Bucket = typename Map::BucketCells;
-    static constexpr bool one_bucket = Map::NUM_BUCKETS == 1;
-    static constexpr bool store_hash = cell_stores_hash<Cell>;
+    static constexpr bool one_partition = !is_join_partitioned_view<Map>;
+    static constexpr bool store_hash = requires(const Cell & cell) { cell.saved_hash; };
     static constexpr bool prefetch_asof = std::is_same_v<typename Map::mapped_type, AsofRowRefs>;
     static constexpr HashTableNoState no_state{};
-    /// `AmacLookup::run` splits the rows into chunks of at most this many rows, so that the row index in a slot fits in 16
-    /// bits. Any size up to 65536 would do.
+    /// Split into chunks so the slot row index fits in `UInt16`.
     static constexpr size_t chunk_rows_max = 1uz << 13;
-    static_assert(Map::NUM_BUCKETS <= 256);
-    static_assert(!robin_hood || !one_bucket, "Only the buckets of a map of several buckets switch to the Robin Hood mode");
+    static_assert(!robin_hood || !one_partition, "Only the maps of a partitioned view switch to the Robin Hood mode");
 
-    /// A slot can keep a string key, a view into the key column, because the string holder copies a key into the arena only
-    /// for an insert.
     using StoredKey = typename Map::key_type;
     static_assert(std::is_trivially_copyable_v<StoredKey>);
-    /// For a key type that builds its keys, `run` gives the policy the keys that the prepare step built for the chunk, in
-    /// `ready_keys`. Then `start` only loads a key and calls nothing, and the policy needs no key getter (`NoKeyGetter`).
     static constexpr bool reads_ready_keys = BuildsKeys<KeyGetter>;
     struct NoKeyGetter
     {
     };
 
-    /// Keeping the key in the slot avoids reloading it from the input on each visit.
     struct RingBase
     {
-        std::array<const Cell *, amac_ring_size> cell{}; /// the cell the next visit reads
-        std::array<UInt16, amac_ring_size> row{};        /// chunk-local probe row
+        std::array<const Cell *, amac_ring_size> cell{};
+        std::array<UInt16, amac_ring_size> row{};
         alignas(64) std::array<StoredKey, amac_ring_size> key{};
     };
-    struct RingWithHash : public RingBase
+    struct RingWithHash : RingBase
     {
         std::array<size_t, amac_ring_size> hash{};
     };
     using TableRing = std::conditional_t<store_hash, RingWithHash, RingBase>;
 
-    /// A map of several buckets: the bucket that the slot walks, an index into `buckets`.
-    struct BucketRing : public TableRing
+    struct PartitionRing : TableRing
     {
-        std::array<UInt8, amac_ring_size> bucket{};
+        std::array<UInt16, amac_ring_size> partition{};
     };
 
-    /// Buckets in the Robin Hood mode: how many cells the slot has walked from the home cell of its key.
-    struct RobinHoodRing : public BucketRing
+    /// Partitions in the Robin Hood mode: how many cells the slot has walked from the home cell of its key.
+    struct RobinHoodRing : PartitionRing
     {
         std::array<UInt32, amac_ring_size> distance{};
     };
 
     using WalkRing = std::conditional_t<
-        one_bucket,
+        one_partition,
         TableRing,
-        std::conditional_t<robin_hood, RobinHoodRing, BucketRing>>;
+        std::conditional_t<robin_hood, RobinHoodRing, PartitionRing>>;
 
     struct FlagRing : WalkRing
     {
         /// A nonzero offset identifies the cell whose used flag we prefetched.
         std::array<size_t, amac_ring_size> pending_offsets{};
     };
+    /// Hit stages for `ASOF`: prefetch the lookup vector, then its search root, before matching.
     enum class AsofStage : UInt8
     {
         FindKey,
@@ -120,43 +101,33 @@ struct AmacFindPolicy
     };
     using Ring = std::conditional_t<prefetch_asof, AsofRing, std::conditional_t<prefetch_used_flags, FlagRing, WalkRing>>;
 
-    /// By value where possible. The key-column pointer is then a field of the frame-local policy. Behind a reference,
-    /// reading it would take two dependent loads.
     using KeyGetterField = std::conditional_t<
         reads_ready_keys,
         NoKeyGetter,
         std::conditional_t<std::is_trivially_copyable_v<KeyGetter>, KeyGetter, KeyGetter &>>;
     KeyGetterField key_getter;
     const Map & map;
-    /// For a map of one bucket, `table` is a copy of its only entry, so that a visit reads the bounds from the frame.
-    const Bucket * buckets = nullptr;
-    Bucket table{};
-    size_t first = 0;              /// a range: the block row of the chunk's first row
-    const UInt64 * list = nullptr; /// a row list: the block rows of the chunk
-    size_t position_base = 0;      /// the position of the chunk's first row in `FindKeysArgs::rows`
-    const UInt8 * skip_data = nullptr; /// indexed by the block row, not by the chunk; null on the fast path
-    const StoredKey * ready_keys = nullptr; /// with `reads_ready_keys`: `[i]` is the key of the chunk's row `i`
+    const Cell * const * partitions = nullptr;
+    size_t shift = 0;
+    size_t cell_bits = 0;
+    JoinPartitionDesc<Cell> table{};
+    size_t first = 0;
+    const UInt64 * list = nullptr;
+    size_t position_base = 0;
+    const UInt8 * skip_data = nullptr; /// indexed by the block row, not by the chunk
+    const StoredKey * ready_keys = nullptr;
     Arena & pool;
     OnRow on_row;
     const UInt8 * used_flags = nullptr;
 
-    [[nodiscard]] ALWAYS_INLINE const Bucket & bucketAt(size_t bucket [[maybe_unused]]) const
+    [[nodiscard]] ALWAYS_INLINE const Cell * cellsOf(const Ring & ring [[maybe_unused]], size_t s [[maybe_unused]]) const
     {
-        if constexpr (one_bucket)
-            return table;
+        if constexpr (one_partition)
+            return table.cells;
         else
-            return buckets[bucket];
+            return partitions[ring.partition[s]];
     }
 
-    [[nodiscard]] ALWAYS_INLINE const Bucket & bucketOf(const Ring & ring [[maybe_unused]], size_t s [[maybe_unused]]) const
-    {
-        if constexpr (one_bucket)
-            return table;
-        else
-            return buckets[ring.bucket[s]];
-    }
-
-    /// `Cell::getHash`, which cannot take the map as its hash function here: the map's `Hash` base is protected.
     [[nodiscard]] ALWAYS_INLINE size_t hashOf(const Cell & cell) const
     {
         if constexpr (store_hash)
@@ -181,19 +152,18 @@ struct AmacFindPolicy
             return key_getter.getKeyHolder(ind, pool);
     }
 
-    ALWAYS_INLINE void miss(Ring & ring, size_t s)
+    ALWAYS_INLINE void miss(const Ring & ring, size_t s)
     {
         const size_t i = ring.row[s];
         on_row(position_base + i, indexAt(i), AmacNotFound<Cell>{});
     }
 
-    /// `Map::offsetInternal` of the cell of a nonzero key, from the bucket of the slot instead of the hash of the key.
+    /// A nonzero key's offset is its one-based cell index across all partitions.
     [[nodiscard]] ALWAYS_INLINE size_t cellOffset(const Ring & ring, size_t s, const Cell * cell) const
     {
-        const Bucket & bucket = bucketOf(ring, s);
-        size_t offset = static_cast<size_t>(cell - bucket.cells) + 1;
-        if constexpr (!one_bucket)
-            offset += bucket.prefix;
+        size_t offset = static_cast<size_t>(cell - cellsOf(ring, s)) + 1;
+        if constexpr (!one_partition)
+            offset += size_t{ring.partition[s]} << cell_bits;
         return offset;
     }
 
@@ -217,28 +187,23 @@ struct AmacFindPolicy
         }
         auto && key_holder = keyHolderAt(i, ind);
         const auto & key = keyHolderGetKey(key_holder);
-        if (unlikely(Cell::isZero(key, no_state)))
+        if (Cell::isZero(key, no_state)) [[unlikely]]
         {
-            /// The zero key lives in the zero-value cell, not in the cells that a walk reads, so a walk would never find it.
+            /// The zero key lives outside the cell buffer, so resolve it synchronously.
             const Cell * cell = map.find(key);
             if (cell)
-                on_row(position_base + i, ind, AmacFound<Cell>{cell, map.offsetInternal(cell)});
+                on_row(position_base + i, ind, AmacFound<Cell>{cell, 0});
             else
                 on_row(position_base + i, ind, AmacNotFound<Cell>{});
             return false;
         }
         const size_t hash = map.hash(key);
         ring.key[s] = key;
-        size_t bucket_no = 0;
-        if constexpr (!one_bucket)
-        {
-            bucket_no = Map::getBucketFromHash(hash);
-            ring.bucket[s] = static_cast<UInt8>(bucket_no);
-        }
+        if constexpr (!one_partition)
+            ring.partition[s] = static_cast<UInt16>(static_cast<UInt32>(hash) >> shift);
         if constexpr (robin_hood)
             ring.distance[s] = 0;
-        const Bucket & bucket = bucketAt(bucket_no);
-        const Cell * cell = bucket.cells + (hash & bucket.mask);
+        const Cell * cell = cellsOf(ring, s) + (hash & table.mask);
         ring.cell[s] = cell;
         ring.row[s] = static_cast<UInt16>(i);
         if constexpr (store_hash)
@@ -249,11 +214,8 @@ struct AmacFindPolicy
 
     static ALWAYS_INLINE void prefetchCell(const Cell * cell)
     {
-        /// Locality 3, although a lookup reads a cell only once. On AArch64, locality 1 compiles to `prfm pldl3keep`, which
-        /// brings the line only to L3, and the visit that reads the cell would still wait for it.
+        /// Locality 3: on AArch64, locality 1 compiles to `prfm pldl3keep` and stops at L3.
         __builtin_prefetch(cell, 0, 3);
-        /// In an array of 40-byte cells, half of the cells cross a cache line boundary. So for a cell wider than 24 bytes, the
-        /// last byte is prefetched too; otherwise the compare of the key would wait for the second line.
         if constexpr (sizeof(Cell) > 24)
             __builtin_prefetch(reinterpret_cast<const char *>(cell) + sizeof(Cell) - 1, 0, 3);
     }
@@ -311,59 +273,51 @@ struct AmacFindPolicy
             else
                 return emitHit(ring, s, cell, cellOffset(ring, s, cell));
         }
-        const Bucket & bucket = bucketOf(ring, s);
+        const Cell * cells = cellsOf(ring, s);
         if constexpr (robin_hood)
         {
-            /// The miss rule of `HashTable::findCellRobinHood`. The keys of a chain are in the order of their home cells. So
-            /// the key is not in the table if this cell's key is closer to its home than the key would be here. In the key's
-            /// home cell, `distance` is 0 and the rule cannot hold, so the hash of the cell's key is not computed there.
-            const size_t place = static_cast<size_t>(cell - bucket.cells);
+            /// Robin Hood miss rule (`HashTable::findCellRobinHood`): absent once a cell past home is closer to its own home.
+            const size_t place = static_cast<size_t>(cell - cells);
             const size_t distance = ring.distance[s];
-            /// The subtraction wraps when the home cell is after `place` in the buffer; the mask takes it modulo the bucket size.
-            if (distance && (common::subIgnoreOverflow(place, hashOf(*cell)) & bucket.mask) < distance)
+            if (distance && (common::subIgnoreOverflow(place, hashOf(*cell)) & table.mask) < distance)
             {
                 miss(ring, s);
                 return AmacStepResult::Done;
             }
             ring.distance[s] = static_cast<UInt32>(distance + 1);
         }
-        if (++cell == bucket.cells_end) [[unlikely]]
-            cell = bucket.cells;
+        if (++cell == cells + table.mask + 1) [[unlikely]]
+            cell = cells;
         ring.cell[s] = cell;
         prefetchCell(cell);
         return AmacStepResult::Advance;
     }
 };
 
-/// The `TwoLevelHashTable` maps of the join, with one bucket or several: `freezeForProbing` lists the cells of their
-/// buckets. The direct-addressed maps (`key8`, `key16`, `range*`) have no collision chain to overlap.
 template <typename Map>
 concept AmacWalkableMap = requires(const Map & map)
 {
-    { map.bucket_cells.data() } -> std::same_as<const typename Map::BucketCells *>;
+    { map.desc(0) } -> std::convertible_to<JoinPartitionDesc<typename Map::cell_type>>;
+    requires sizeof(typename Map::key_type) > 2;
 };
 
-template <typename Map>
-constexpr bool amac_buckets_switch_to_robin_hood = false;
-template <AmacWalkableMap Map>
-constexpr bool amac_buckets_switch_to_robin_hood<Map> = GrowerWithRobinHood<typename Map::Impl::grower_type>;
-
-/// The `LowCardinality` getter stays on `PrefetchingLookup`: it deduplicates lookups per dictionary index through its own
-/// cache, and a ring would bypass that cache.
+/// `LowCardinality` stays on `PrefetchingLookup` so lookups deduplicate per dictionary index.
 template <typename KeyGetter, typename Map, bool robin_hood>
-constexpr bool amac_probe_supported = AmacWalkableMap<Map> && (!robin_hood || amac_buckets_switch_to_robin_hood<Map>)
+constexpr bool amac_probe_supported = AmacWalkableMap<Map> && (!robin_hood || is_join_partitioned_view<Map>)
     && !is_low_cardinality_join_key_getter<KeyGetter>;
 
-/// The table must be frozen and its bucket mode must match `robin_hood`.
-/// For `BuildsKeys` getters, the caller prepares the keys before each search.
+/// Requires a frozen table whose partition mode matches `robin_hood`, and pre-built keys for `BuildsKeys` getters.
 template <bool robin_hood, bool prefetch_used_flags = false>
 struct AmacLookup
 {
     static constexpr bool retires_rows_in_order = false;
 
     template <HashJoin::Type TYPE, typename Maps>
-    static constexpr bool supports = amac_probe_supported<
-        typename KeyGetterForType<TYPE, const JoinMapOf<TYPE, Maps>>::Type, JoinMapOf<TYPE, Maps>, robin_hood>;
+    using KeyGetterOf = typename KeyGetterForType<TYPE, const JoinMapOf<TYPE, Maps>>::Type;
+
+    template <HashJoin::Type TYPE, typename Maps>
+    static constexpr bool supports = amac_probe_supported<KeyGetterOf<TYPE, Maps>, JoinMapOf<TYPE, Maps>, robin_hood>
+        || amac_probe_supported<KeyGetterOf<TYPE, Maps>, JoinPartitionedFormOf<TYPE, Maps>, robin_hood>;
 
     template <typename Policy, typename KeyGetter, bool is_asof_join>
     ALWAYS_INLINE static decltype(auto) keyGetterFor(const FindKeysArgs & args [[maybe_unused]])
@@ -377,17 +331,28 @@ struct AmacLookup
     template <HashJoin::Type TYPE, typename Maps, bool fast_path, bool row_list, typename OnRow>
     ALWAYS_INLINE static size_t run(const FindKeysArgs & args, OnRow && on_row)
     {
-        using Map = JoinMapOf<TYPE, Maps>;
+        return args.table.visitForm<TYPE, Maps>([&]<typename Form>(const Form & map) ALWAYS_INLINE -> size_t
+        {
+            if constexpr (!amac_probe_supported<KeyGetterOf<TYPE, Maps>, Form, robin_hood>)
+                UNREACHABLE();
+            else
+                return runOn<TYPE, Maps, fast_path, row_list>(args, map, on_row);
+        });
+    }
+
+    template <HashJoin::Type TYPE, typename Maps, bool fast_path, bool row_list, typename Map, typename OnRow>
+    ALWAYS_INLINE static size_t runOn(const FindKeysArgs & args, const Map & map, OnRow && on_row)
+    {
         using Cell = typename Map::cell_type;
-        using KeyGetter = typename KeyGetterForType<TYPE, const Map>::Type;
+        using KeyGetter = KeyGetterOf<TYPE, Maps>;
         using Policy = AmacFindPolicy<KeyGetter, Map, robin_hood, fast_path, row_list, std::decay_t<OnRow>, prefetch_used_flags>;
         constexpr bool is_asof_join = std::is_same_v<Maps, HashJoin::MapsAsof>;
         static_assert(std::is_void_v<decltype(on_row(0uz, 0uz, AmacNotFound<Cell>{}))>, "The ring cannot stop at a row");
 
         chassert(row_list == (args.rows.rows != nullptr));
-        const Map & map = args.table.mapOf<TYPE, Maps>();
-        chassert(map.bucket_cells.size() == Map::NUM_BUCKETS, "The table was not frozen");
-        chassert(map.robin_hood_buckets == (robin_hood ? Map::RobinHoodBuckets::All : Map::RobinHoodBuckets::None));
+        chassert(map.isFrozen(), "The table was not frozen");
+        if constexpr (is_join_partitioned_view<Map>)
+            chassert(map.isRobinHood() == robin_hood);
         decltype(auto) key_getter = keyGetterFor<Policy, KeyGetter, is_asof_join>(args);
 
         const size_t size = args.rows.size;
@@ -407,8 +372,7 @@ struct AmacLookup
             Policy policy{
                 .key_getter = key_getter,
                 .map = map,
-                .buckets = map.bucket_cells.data(),
-                .table = map.bucket_cells.front(),
+                .table = map.desc(0),
                 .first = args.rows.first + chunk_begin,
                 .list = row_list ? args.rows.rows + chunk_begin : nullptr,
                 .position_base = chunk_begin,
@@ -417,6 +381,12 @@ struct AmacLookup
                 .pool = pool,
                 .on_row = on_row,
                 .used_flags = args.used_flags};
+            if constexpr (is_join_partitioned_view<Map>)
+            {
+                policy.partitions = map.cellBases();
+                policy.cell_bits = map.cellBits();
+                policy.shift = map.partitionShift();
+            }
             /// Inlined, so that what `on_row` captured by reference stays in registers, like the fields of the frame-local policy.
             [[clang::always_inline]] amacRun(policy, chunk_rows);
         }
@@ -424,8 +394,6 @@ struct AmacLookup
     }
 };
 
-/// Instantiated in `FindKeysAmacMaps*.cpp`, one file per map. An `ASOF` join takes only the single pass, so there is no instance
-/// for `MapsAsof`.
 extern template FindKeysFn selectFindKeys<HashJoin::MapsOne, AmacLookup<false>>(HashJoin::Type, FindKeysMode, bool);
 extern template FindKeysFn selectFindKeys<HashJoin::MapsOne, AmacLookup<true>>(HashJoin::Type, FindKeysMode, bool);
 extern template FindKeysFn selectFindKeys<HashJoin::MapsAll, AmacLookup<false>>(HashJoin::Type, FindKeysMode, bool);
