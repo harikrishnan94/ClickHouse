@@ -203,8 +203,14 @@ IColumn::Selector hashToSelector(PaddedSpan<const UInt32> hashes, Sharder sharde
 }
 
 Blocks scatterBlockByHash(const Strings & key_columns_names, const Block & block, size_t num_shards);
+/// Releases each column of `block` once it is scattered, which frees it if `block` held the last reference.
+/// With one shard, the result is `block` itself.
+Blocks scatterBlockByHash(const Strings & key_columns_names, Block && block, size_t num_shards);
 Blocks scatterBlockByHash(const Strings & key_columns_names, const Blocks & blocks, size_t num_shards);
 Blocks scatterBlockByHash(const Strings & key_columns_names, const BlocksList & blocks, size_t num_shards);
+/// The hash of the keys from which `scatterBlockByHash` picks the shard of a row, if every row of `block` has the same one, else
+/// `std::nullopt`, as for an empty block. Rows with equal hashes always go to the same shard; distinct keys can share a hash.
+std::optional<UInt32> oneScatterHash(const Strings & key_columns_names, const Block & block);
 
 constexpr bool hasNonJoinedBlocks(JoinKind kind, JoinStrictness strictness)
 {
