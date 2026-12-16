@@ -186,6 +186,7 @@ struct Node
     Kind kind = Kind::None;
     size_t width = 0; /// Row byte size for `Kind::Fixed`.
     bool needs_sizes = false; /// True if this node or a descendant is `Kind::String` or `Kind::Array`.
+    bool has_nullable = false; /// True if this node or a descendant is `Kind::Nullable`.
     /// `Kind::Nullable`: `{null_map, nested}`; `Kind::Tuple` / `Kind::Array`: element column(s).
     VectorWithMemoryTracking<Node> children;
 
@@ -196,6 +197,8 @@ struct Node
     ScatterScratch scratch;
     PaddedPODArray<StringCursor> string_cursors;
     PaddedPODArray<ArrayCursor> array_cursors;
+    /// `Kind::Nullable`: the null map of a source that has none, which means it has no NULLs.
+    PaddedPODArray<UInt8> zeros;
 };
 
 template <typename T, typename Column>
@@ -208,9 +211,13 @@ void forEachChild(Kind kind, Column & column, F && f)
     {
         case Kind::Nullable:
         {
-            auto & nullable = assert_cast<WithConstOf<ColumnNullable, Column> &>(column);
-            f(0, nullable.getNullMapColumn());
-            f(1, nullable.getNestedColumn());
+            /// A source may have no null map, so `buildNode` and `bindSource` visit the children of a source themselves.
+            if constexpr (!std::is_const_v<Column>)
+            {
+                auto & nullable = assert_cast<ColumnNullable &>(column);
+                f(0, nullable.getNullMapColumn());
+                f(1, nullable.getNestedColumn());
+            }
             return;
         }
         case Kind::Tuple:
@@ -251,7 +258,18 @@ Node buildNode(const IColumn & column, size_t num_pieces, size_t rows, bool allo
             node.sizes.resize_fill(num_pieces, 0);
             node.array_cursors.resize_fill(num_pieces);
             break;
-        case Kind::Nullable:
+        case Kind::Nullable: {
+            node.has_nullable = true;
+            Node null_map;
+            null_map.kind = Kind::Fixed;
+            null_map.width = 1;
+            null_map.scratch.init(num_pieces, chooseStoreMode(null_map.width, num_pieces, rows, allow_combining));
+            node.children.push_back(std::move(null_map));
+            node.children.push_back(
+                buildNode(assert_cast<const ColumnNullable &>(column).getNestedColumn(), num_pieces, rows, allow_combining));
+            node.needs_sizes = node.children.back().needs_sizes;
+            return node;
+        }
         case Kind::Tuple:
             break;
         case Kind::None:
@@ -264,6 +282,7 @@ Node buildNode(const IColumn & column, size_t num_pieces, size_t rows, bool allo
         {
             node.children.push_back(buildNode(part, num_pieces, node.kind == Kind::Array ? 0 : rows, allow_combining));
             node.needs_sizes = node.needs_sizes || node.children.back().needs_sizes;
+            node.has_nullable = node.has_nullable || node.children.back().has_nullable;
         });
     return node;
 }
@@ -284,7 +303,32 @@ void bindSource(Node & node, const IColumn & column)
     {
         node.offsets = assert_cast<const ColumnArray &>(column).getOffsets().data();
     }
+    else if (node.kind == Kind::Nullable)
+    {
+        const auto & nullable = assert_cast<const ColumnNullable &>(column);
+        if (const auto * null_map = nullable.tryGetNullMapColumn())
+        {
+            bindSource(node.children[0], *null_map);
+        }
+        else
+        {
+            node.zeros.resize_fill(nullable.size(), 0);
+            node.children[0].data = reinterpret_cast<const char *>(node.zeros.data());
+        }
+        bindSource(node.children[1], nullable.getNestedColumn());
+        return;
+    }
     forEachChild(node.kind, column, [&](size_t i, const IColumn & part) { bindSource(node.children[i], part); });
+}
+
+/// A piece keeps a null map only if it has a NULL, as a `Nullable` column filled by `insertFrom` does.
+void dropEmptyNullMaps(const Node & node, IColumn & column)
+{
+    if (!node.has_nullable)
+        return;
+    forEachChild(node.kind, column, [&](size_t i, IColumn & part) { dropEmptyNullMaps(node.children[i], part); });
+    if (node.kind == Kind::Nullable)
+        assert_cast<ColumnNullable &>(column).dropNullMapIfNoNulls();
 }
 
 void sizeRange(Node & node, size_t begin, size_t end, size_t piece)
@@ -763,6 +807,8 @@ VectorWithMemoryTracking<MutableColumnPtr> scatterWithKernels(
         scatterRows(root, ids[b].data(), ids[b].size());
     }
     drainNode(root);
+    for (auto & piece : pieces)
+        dropEmptyNullMaps(root, *piece);
     return pieces;
 }
 

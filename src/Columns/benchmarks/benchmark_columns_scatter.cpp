@@ -181,7 +181,7 @@ ColumnPtr makeTupleUInt64String(size_t rows, Rng & rng)
 ColumnPtr makeLowCardinalityString(size_t rows, Rng & rng)
 {
     const auto keys = makeStrings(low_cardinality_keys, default_avg, rng);
-    auto column = DataTypeLowCardinality(std::make_shared<DataTypeString>()).createColumn();
+    auto column = DataTypeLowCardinality(make_intrusive<DataTypeString>()).createColumn();
     for (size_t i = 0; i < rows; ++i)
     {
         const auto key = keys->getDataAt(rng() % low_cardinality_keys);
@@ -328,11 +328,11 @@ Block makeBlock(size_t rows)
     for (UInt64 i = 0; i < 8; ++i)
         rngs.emplace_back(data_seed + i); // NOLINT(bugprone-random-generator-seed,cert-msc32-c,cert-msc51-cpp): fixed seed
     for (size_t i = 0; i < 4; ++i)
-        add(makeNumbers<UInt64>(rows, rngs[i]), std::make_shared<DataTypeUInt64>());
+        add(makeNumbers<UInt64>(rows, rngs[i]), make_intrusive<DataTypeUInt64>());
     for (size_t i = 4; i < 6; ++i)
-        add(makeStrings(rows, default_avg, rngs[i]), std::make_shared<DataTypeString>());
-    add(withNulls(makeNumbers<UInt32>(rows, rngs[6]), rngs[6]), std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt32>()));
-    add(makeLowCardinalityString(rows, rngs[7]), std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
+        add(makeStrings(rows, default_avg, rngs[i]), make_intrusive<DataTypeString>());
+    add(withNulls(makeNumbers<UInt32>(rows, rngs[6]), rngs[6]), make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt32>()));
+    add(makeLowCardinalityString(rows, rngs[7]), make_intrusive<DataTypeLowCardinality>(make_intrusive<DataTypeString>()));
     return Block(std::move(columns));
 }
 

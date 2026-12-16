@@ -296,8 +296,14 @@ testing::AssertionResult sameColumn(const IColumn & expected, const IColumn & ac
     if (const auto * expected_nullable = typeid_cast<const ColumnNullable *>(&expected))
     {
         const auto & actual_nullable = assert_cast<const ColumnNullable &>(actual);
-        if (auto result = samePart("null map", expected_nullable->getNullMapColumn(), actual_nullable.getNullMapColumn()); !result)
-            return result;
+        const auto * expected_null_map = expected_nullable->tryGetNullMapColumn();
+        const auto * actual_null_map = actual_nullable.tryGetNullMapColumn();
+        if (!expected_null_map != !actual_null_map)
+            return testing::AssertionFailure() << (actual_null_map ? "a null map" : "no null map") << ", expected "
+                                               << (expected_null_map ? "one" : "none");
+        if (expected_null_map)
+            if (auto result = samePart("null map", *expected_null_map, *actual_null_map); !result)
+                return result;
         return samePart("Nullable nested column", expected_nullable->getNestedColumn(), actual_nullable.getNestedColumn());
     }
 
@@ -755,16 +761,16 @@ private:
 FunctionBasePtr makeCaptureOnlyFunction(const DataTypes & argument_types)
 {
     return std::make_shared<FunctionToFunctionBaseAdaptor>(
-        std::make_shared<FunctionCaptureOnly>(argument_types.size()), argument_types, std::make_shared<DataTypeUInt8>());
+        std::make_shared<FunctionCaptureOnly>(argument_types.size()), argument_types, make_intrusive<DataTypeUInt8>());
 }
 
 ColumnPtr makeFunctionWithCaptures(size_t rows)
 {
     static const DataTypes argument_types{
-        std::make_shared<DataTypeUInt64>(),
-        std::make_shared<DataTypeString>(),
+        make_intrusive<DataTypeUInt64>(),
+        make_intrusive<DataTypeString>(),
         DataTypeFactory::instance().get("Nullable(UInt64)"),
-        std::make_shared<DataTypeUInt64>()};
+        make_intrusive<DataTypeUInt64>()};
     static const FunctionBasePtr function = makeCaptureOnlyFunction(argument_types);
 
     const auto nullable = makeFromFields(
@@ -778,14 +784,14 @@ ColumnPtr makeFunctionWithCaptures(size_t rows)
 
 ColumnPtr makeFunctionWithoutCaptures(size_t rows)
 {
-    static const FunctionBasePtr function = makeCaptureOnlyFunction({std::make_shared<DataTypeUInt64>()});
+    static const FunctionBasePtr function = makeCaptureOnlyFunction({make_intrusive<DataTypeUInt64>()});
     return ColumnFunction::create(rows, function, ColumnsWithTypeAndName{});
 }
 
 ColumnPtr makeAggregateStates(size_t rows)
 {
     tryRegisterAggregateFunctions();
-    DataTypes argument_types = {std::make_shared<DataTypeUInt64>()};
+    DataTypes argument_types = {make_intrusive<DataTypeUInt64>()};
     Array parameters;
     AggregateFunctionProperties properties;
     const auto function = AggregateFunctionFactory::instance().get("sum", NullsAction::EMPTY, argument_types, parameters, properties);
@@ -1278,7 +1284,7 @@ ColumnPtr makeConstNullableString(size_t rows)
 
 ColumnPtr makeConstFunction(size_t rows)
 {
-    static const DataTypePtr argument_type = std::make_shared<DataTypeUInt64>();
+    static const DataTypePtr argument_type = make_intrusive<DataTypeUInt64>();
     static const FunctionBasePtr function = makeCaptureOnlyFunction({argument_type});
     auto captured = ColumnUInt64::create();
     captured->insertValue(42);
@@ -1356,19 +1362,22 @@ testing::AssertionResult collectArrays(const IColumn & column, std::vector<Array
 {
     if (const auto * string = typeid_cast<const ColumnString *>(&column))
     {
-        arrays.push_back(arrayState(string->getOffsets()));
-        arrays.push_back(arrayState(string->getChars()));
+        /// The const accessors return views without the capacity.
+        auto & mutable_string = const_cast<ColumnString &>(*string);
+        arrays.push_back(arrayState(mutable_string.getOffsets()));
+        arrays.push_back(arrayState(mutable_string.getChars()));
         return testing::AssertionSuccess();
     }
     if (const auto * fixed_string = typeid_cast<const ColumnFixedString *>(&column))
     {
-        arrays.push_back(arrayState(fixed_string->getChars()));
+        arrays.push_back(arrayState(const_cast<ColumnFixedString &>(*fixed_string).getChars()));
         return testing::AssertionSuccess();
     }
     if (const auto * nullable = typeid_cast<const ColumnNullable *>(&column))
     {
-        if (auto result = collectArrays(nullable->getNullMapColumn(), arrays); !result)
-            return result;
+        if (const auto * null_map = nullable->tryGetNullMapColumn())
+            if (auto result = collectArrays(*null_map, arrays); !result)
+                return result;
         return collectArrays(nullable->getNestedColumn(), arrays);
     }
     if (const auto * array = typeid_cast<const ColumnArray *>(&column))
