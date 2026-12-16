@@ -3285,8 +3285,10 @@ size_t HashJoin::findNewKeyRows(
     disjunct.skip = skip;
     const size_t end = join_mask.getSize();
     chassert(key_columns.empty() || key_columns.front()->size() == end);
-    /// A table has no published partitions before the end of its first round, see `closeRound`.
-    if (!data->tables.front()->keys())
+    /// Before the end of the first round, or after a publish that threw, the partitions of the table are not published, see
+    /// `closeRound`, so no lookup can run. Every row then counts as new: that stores only rows that the filter would drop.
+    const HashJoinTable & table = *data->tables.front();
+    if (!table.keys() || !table.lookupsReady())
     {
         size_t new_keys = 0;
         for (size_t row = 0; row < end; ++row)
@@ -3311,7 +3313,7 @@ size_t HashJoin::findNewKeyRows(
         const size_t size = std::min(batch_rows, end - batch_first);
         find_keys(
             JoinProbe::FindKeysArgs{
-                .table = *data->tables.front(),
+                .table = table,
                 .disjunct = disjunct,
                 .rows = {.first = batch_first, .rows = nullptr, .size = size},
                 .enable_prefetch = enableSoftwarePrefetch(),

@@ -202,6 +202,26 @@ void HashJoinTable::setFormsRoundSize(const JoinRoundSize & size, bool may_grow)
         });
 }
 
+bool HashJoinTable::lookupsReady() const
+{
+    if (!isPartitioned())
+        return true;
+    return std::visit(
+        [&](const auto & maps_)
+        {
+            return maps_.visit(
+                key_type,
+                []<typename Table>(const std::shared_ptr<Table> & table)
+                {
+                    if constexpr (is_join_map_forms<Table>)
+                        return table && (!table->partitioned || table->partitioned->isPublished());
+                    else
+                        return true;
+                });
+        },
+        maps);
+}
+
 void HashJoinTable::publishPartitionDescriptors()
 {
     visitStoredForm(

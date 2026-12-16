@@ -278,29 +278,35 @@ public:
     /// Fills the descriptors of the lookups. Creates each missing partition empty, and in the Robin Hood mode if the round sized
     /// the partitions in it, so that it does not make the summary mixed. A view that has no partition creates none: every
     /// descriptor then points to one empty cell, so that a lookup misses. No insert may run until the next `setRoundSize`.
+    /// The allocations come first, so that a throw leaves the view unpublished, see `isPublished`.
     void publishPartitionDescriptors()
     {
+        published = false;
         countGrowth();
         const size_t num_partitions = numPartitions();
         hot.resize(num_partitions);
         prefix.resize(num_partitions);
         partition_is_robin_hood.resize(num_partitions);
+        const bool has_partitions = std::ranges::any_of(maps, [](const auto & map) { return map != nullptr; });
+        if (has_partitions)
+            for (size_t p = 0; p < num_partitions; ++p)
+                createMissingPartition(p);
+
         published_cells = 0;
         published_bytes = 0;
         robin_hood_summary = JoinRobinHoodSummary::None;
-        published = true;
-        if (std::ranges::none_of(maps, [](const auto & map) { return map != nullptr; }))
+        if (!has_partitions)
         {
             std::ranges::fill(hot, Desc{.cells = noCells(), .mask = 0});
             std::ranges::fill(prefix, 0);
             std::ranges::fill(partition_is_robin_hood, 0);
+            published = true;
             return;
         }
 
         size_t robin_hood_partitions = 0;
         for (size_t p = 0; p < num_partitions; ++p)
         {
-            createMissingPartition(p);
             const Map & map = *maps[p];
             const size_t cells = map.getBufferSizeInCells();
             hot[p] = {.cells = map.cells(), .mask = cells - 1};
@@ -314,6 +320,7 @@ public:
             robin_hood_summary = JoinRobinHoodSummary::All;
         else if (robin_hood_partitions)
             robin_hood_summary = JoinRobinHoodSummary::Mixed;
+        published = true;
     }
     void freeze() { publishPartitionDescriptors(); }
 

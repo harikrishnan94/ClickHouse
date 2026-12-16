@@ -259,6 +259,9 @@ public:
 
     bool isPartitioned() const { return num_partitions > 1; }
     size_t numPartitions() const { return num_partitions; }
+    /// Whether a lookup can read the table: false for the partitioned form while its partitions are not published, see
+    /// `publishPartitionDescriptors`.
+    bool lookupsReady() const;
 
     /// The arena of build stream `stream`. No other call may use it at the same time.
     Arena & arena(size_t stream) { return *arenas[stream]; }
