@@ -1,11 +1,11 @@
 #pragma once
 
+#include <Interpreters/HashJoin/JoinPartitionView.h>
 #include <Interpreters/HashJoin/LookupMethod.h>
 #include <base/arithmeticOverflow.h>
 #include <Common/Arena.h>
 #include <Common/HashTable/HashTable.h>
 #include <Common/HashTable/HashTableKeyHolder.h>
-#include <Common/HashTable/PartitionedFixedHashTable.h>
 
 #include <array>
 #include <bit>
@@ -385,18 +385,19 @@ struct AmacFindPolicy
     }
 };
 
-/// Requires a frozen table and at most `max_amac_batch_rows` contiguous rows. `robin_hood` must be true exactly when some
-/// bucket of the table is in the Robin Hood mode.
+/// Requires a frozen table and at most `max_amac_batch_rows` contiguous rows. `robin_hood` must be whether the Robin Hood summary
+/// of the table is not `JoinRobinHoodSummary::None`.
 template <bool robin_hood, bool prefetch_used_flags = false>
 struct AmacLookup
 {
-    /// `LowCardinality` stays on `PrefetchingLookup` so lookups deduplicate per dictionary index.
+    /// `LowCardinality` stays on `PrefetchingLookup` so lookups deduplicate per dictionary index. The ring walks only the single
+    /// form: a partitioned table does not use the AMAC lookup, see `HashJoinTable::freezeForProbing`.
     template <HashJoin::Type TYPE, typename Maps>
     static constexpr bool supports = []
     {
         using Map = JoinMapOf<TYPE, Maps>;
         using KeyGetter = typename KeyGetterForType<TYPE, const Map>::Type;
-        if constexpr (!is_partitioned_fixed_table<Map>)
+        if constexpr (is_join_single_view<Map>)
             return (!robin_hood || GrowerWithRobinHood<typename Map::Impl::grower_type>) && !is_low_cardinality_join_key_getter<KeyGetter>;
         return false;
     }();
@@ -423,7 +424,7 @@ struct AmacLookup
         chassert(!args.rows.rows);
         const Map & map = args.table.mapOf<TYPE, Maps>();
         chassert(map.bucket_cells.size() == Map::NUM_BUCKETS, "The table was not frozen");
-        chassert(args.table.hasRobinHoodBuckets() == robin_hood);
+        chassert((args.table.robinHoodSummary() != JoinRobinHoodSummary::None) == robin_hood);
 
         const size_t size = args.rows.size;
         chassert(size <= max_amac_batch_rows);

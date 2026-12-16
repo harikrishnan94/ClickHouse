@@ -7,7 +7,6 @@
 #include <Common/ProfileEvents.h>
 #include <base/scope_guard.h>
 
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <optional>
@@ -43,12 +42,10 @@ struct InsertKeysArgs
     bool enable_prefetch = false;
     /// The insert adds its count of new keys here, also when it throws: the keys added before the throw stay in the map.
     std::atomic<size_t> & num_keys;
-    /// For a key getter that builds many keys at once (`PreparedJoinKeys`): the skip bytes of the block, and, if set, the
-    /// keys that the slot scatter of the parallel layout built for every row of the block that it routed (`buildAllKeys`).
+    /// For a key getter that builds many keys at once (`PreparedJoinKeys`): the skip bytes of the block.
     const UInt8 * skip = nullptr;
-    const PaddedPODArray<UInt128> * prebuilt_keys = nullptr;
-    /// Set when the rows may fill a bucket that must not grow, see `JoinGrowthStop`.
-    const JoinGrowthStop * growth_stop = nullptr;
+    /// Whether the round refuses the growth of the maps, see `HashJoinTable::setRoundBucketSize`.
+    bool check_refused = false;
 
     /// What storing a row reads. The `ASOF` fields are set only for `MapsAsof`.
     UInt32 block_no = 0;
@@ -59,11 +56,11 @@ struct InsertKeysArgs
 };
 
 /// Emplaces the selected rows in order, skipping NULL keys and rows excluded by the ON mask. Each call to `store` must
-/// finish before the next emplace, which may move cells. Returns whether a NULL key was skipped.
-/// Stops after the row that sets `args.growth_stop->growth_refused`.
+/// finish before the next emplace, which may move cells. Returns whether a NULL key was skipped. With `args.check_refused`,
+/// sets `refused` and stops after a row whose new key filled its map above the fill limit.
 /// Inline the loop so the values that `store` captures from `insertKeys` can stay in registers.
 template <typename Maps, bool row_list, typename Map, typename KeyGetter, typename Store>
-ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const InsertKeysArgs & args, Store && store)
+ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const InsertKeysArgs & args, bool & refused, Store && store)
 {
     /// Copy the getter when that is cheap: the loop reloads a getter behind a reference after every out-of-line `RowRefList::insert`.
     std::conditional_t<std::is_trivially_copyable_v<KeyGetter>, KeyGetter, KeyGetter &> key_getter = key_getter_;
@@ -75,7 +72,9 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
     const std::optional<NullMapView> null_map = args.null_map;
     const JoinCommon::JoinMask & join_mask = args.join_mask;
     Arena & pool = args.pool;
-    const JoinGrowthStop * const growth_stop = args.growth_stop;
+    /// A direct-addressed map never grows.
+    constexpr bool may_refuse = requires { map.growthRefused(); };
+    [[maybe_unused]] const bool check_refused = args.check_refused;
     const auto row_of = [&](size_t i) __attribute__((always_inline)) -> size_t
     {
         if constexpr (row_list)
@@ -86,11 +85,9 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
 
     constexpr bool can_prefetch = join_prefetch_supported<KeyGetter, Map>;
 
-    /// A two-level map skips the size check of `shouldUseJoinPrefetch`: summing its buckets would race with the resizes that
-    /// other threads do under their own slot locks.
     bool use_prefetch = false;
     if constexpr (can_prefetch)
-        use_prefetch = Map::NUM_BUCKETS > 1 ? args.enable_prefetch : shouldUseJoinPrefetch(args.enable_prefetch, &map);
+        use_prefetch = shouldUseJoinPrefetch(args.enable_prefetch, &map);
 
     bool skipped_null_key = false;
 
@@ -101,9 +98,7 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
     [[maybe_unused]] const UInt8 * const skip = args.skip;
     if constexpr (prepared)
     {
-        if (args.prebuilt_keys && size)
-            key_getter.usePrebuiltKeys(*args.prebuilt_keys, row_of(0));
-        else if constexpr (row_list)
+        if constexpr (row_list)
             key_getter.prepareAscendingRows({list, size}, skip);
         else
             key_getter.prepareRange({first, first + size}, skip);
@@ -163,16 +158,22 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
         const bool inserted = emplace_result.isInserted();
         store(ind, emplace_result);
 
-        /// Only a new key can find its bucket full.
-        if (inserted && growth_stop && unlikely(growth_stop->growth_refused))
-            break;
+        /// Only a new key can fill its map.
+        if constexpr (may_refuse)
+        {
+            if (inserted && check_refused && map.growthRefused()) [[unlikely]]
+            {
+                refused = true;
+                break;
+            }
+        }
     }
     return skipped_null_key;
 }
 
 /// Inserts the rows `args.rows` into `map`, and stores each row right after the emplace of its key. The `is_inserted` it returns
-/// comes from these rows only. The result has `capacity_limit_reached` if the insert stopped after a row that set
-/// `args.growth_stop->growth_refused`.
+/// comes from these rows only. The result has `capacity_limit_reached` if the insert stopped after a row whose map refused to
+/// grow.
 ///
 /// Kept out of line: with the libc++ 23 headers the inliner folds the loop into its caller, which then overlaps fewer of its
 /// independent cache misses with join software prefetch on (TPC-H Q9 1.3x slower at 4 to 16 threads on aarch64).
@@ -196,10 +197,12 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
     size_t new_keys = 0;
     SCOPE_EXIT({ args.num_keys.fetch_add(new_keys, std::memory_order_relaxed); });
 
+    bool refused = false;
     const bool skipped_null_key = emplaceWithPrefetch<Maps, row_list>(
         map,
         key_getter,
         args,
+        refused,
         [&]([[maybe_unused]] size_t ind, auto & emplace_result) __attribute__((always_inline))
         {
             new_keys += emplace_result.isInserted();
@@ -246,7 +249,7 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
     /// one of those.
     if constexpr (!SetJoinMaps<Maps>)
         result.is_inserted |= skipped_null_key;
-    result.capacity_limit_reached = args.growth_stop && args.growth_stop->growth_refused;
+    result.capacity_limit_reached = refused;
     return result;
 }
 
@@ -254,11 +257,6 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
 
 namespace DB
 {
-
-namespace ErrorCodes
-{
-extern const int LOGICAL_ERROR;
-}
 
 template <typename Maps>
 BuildResult HashJoinTable::insert(
@@ -268,7 +266,7 @@ BuildResult HashJoinTable::insert(
     absl::FunctionRef<void(size_t, bool)> add_bytes,
     absl::FunctionRef<bool(size_t)> reserve_arena)
 {
-    /// Rehashing a bucket invalidates the cell pointers cached by `freezeForProbing`.
+    /// Rehashing a map invalidates the cell pointers cached by `freezeForProbing`.
     chassert(amac_support == AmacSupport::Unsupported, "insert must not run after freezeForProbing");
     return dispatchType([&]<Type TYPE>() { return insertTyped<TYPE, Maps>(settings, rows, arena(stream), add_bytes, reserve_arena); });
 }
@@ -281,40 +279,9 @@ BuildResult HashJoinTable::insertTyped(
     absl::FunctionRef<void(size_t, bool)> add_bytes,
     absl::FunctionRef<bool(size_t)> reserve_arena)
 {
-    using Map = JoinMapOf<TYPE, Maps>;
-    using KeyGetter = typename KeyGetterForType<TYPE, Map>::Type;
+    /// Both forms have the same cells, so they share the key getter.
+    using KeyGetter = typename KeyGetterForType<TYPE, JoinMapOf<TYPE, Maps>>::Type;
     constexpr bool is_asof_join = std::is_same_v<Maps, HashJoin::MapsAsof>;
-
-    Map & map = typedMap<TYPE, Maps>(*this);
-
-    std::vector<ScatteredBlock::Selector> scattered;
-    std::span<const ScatteredBlock::Selector> per_slot(&rows.selector, 1);
-    /// If the key getter can build its keys ahead, the scatter builds them here once, for the inserts of all slots.
-    PaddedPODArray<UInt128> prebuilt_keys;
-    [[maybe_unused]] std::optional<std::array<UInt32, Map::NUM_BUCKETS>> bucket_rows_array;
-    UInt32 * bucket_rows = nullptr;
-    /// Only the parallel layout has more than one slot, and only its maps have more than one bucket.
-    if constexpr (Map::NUM_BUCKETS > 1)
-    {
-        if (slots.size() > 1 && rows.selector.size())
-        {
-            /// Only `rowsFitInRound` reads them, in a round that refuses the growth.
-            if (round_refuses_growth)
-                bucket_rows = bucket_rows_array.emplace().data();
-            scattered = scatterBySlot<TYPE, is_asof_join>(map, rows, prebuilt_keys, bucket_rows);
-            per_slot = scattered;
-        }
-    }
-    else
-        chassert(slots.size() == 1);
-    if constexpr (!PreparedKeyGetter<KeyGetter>)
-        chassert(prebuilt_keys.empty(), "Join keys were built ahead for a key getter that does not read them");
-    if (!prebuilt_keys.empty() && prebuilt_keys.size() != rows.key_columns.at(0)->size())
-        throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
-            "{} join keys were built ahead for a block of {} rows",
-            prebuilt_keys.size(),
-            rows.key_columns.at(0)->size());
 
     KeyGetter key_getter = createJoinKeyGetter<KeyGetter, is_asof_join>(rows.key_columns, key_sizes);
 
@@ -325,7 +292,7 @@ BuildResult HashJoinTable::insertTyped(
         .pool = arena,
         .enable_prefetch = settings.enable_software_prefetch,
         .num_keys = num_keys,
-        .prebuilt_keys = prebuilt_keys.empty() ? nullptr : &prebuilt_keys,
+        .check_refused = round_refuses_growth,
         .block_no = rows.stored_block_no,
         .any_take_last_row = settings.any_take_last_row,
     };
@@ -335,11 +302,10 @@ BuildResult HashJoinTable::insertTyped(
         args.asof_type = *settings.asof_type;
         args.asof_inequality = settings.asof_inequality;
     }
-    /// The skip bytes of the block, for the inserts of all slots.
     if constexpr (PreparedKeyGetter<KeyGetter>)
         args.skip = key_getter.skipOrAllSelected(buildRowSkipData(rows.null_map, rows.join_mask, key_getter.skip_buffer));
 
-    /// No other call allocates in `arena` meanwhile. The guard also counts what was allocated before a throw, as the slots do below.
+    /// No other call allocates in `arena` meanwhile. The guard also counts what was allocated before a throw, as the maps do below.
     const size_t arena_bytes_before = arena.allocatedBytes();
     SCOPE_EXIT({ add_bytes(arena.allocatedBytes() - arena_bytes_before, /*buffers=*/false); });
 
@@ -367,77 +333,68 @@ BuildResult HashJoinTable::insertTyped(
     const auto arena_bytes_of = [&](size_t num_rows)
     { return num_rows * node_bytes + static_cast<size_t>(std::ceil(static_cast<double>(num_rows) * key_bytes_per_row)); };
 
-    auto insert_slot = [&](size_t slot) -> bool
-    {
-        const ScatteredBlock::Selector & selector = per_slot[slot];
-        const size_t bytes_before = slots.slotBytes(map, slot);
-        /// Under the slot lock so a concurrent limit check cannot miss this slot. Also when an insert throws: the
-        /// rows before it stay in the map, and `StorageJoin` keeps serving them.
-        SCOPE_EXIT({ add_bytes(slots.slotBytes(map, slot) - bytes_before, /*buffers=*/true); });
-
-        /// The slots of a block are inserted one after another, so they can share `args`.
-        args.growth_stop = nullptr;
-        if (round_sized)
+    visitFormOf<TYPE, Maps>(
+        *this,
+        [&]<typename Form>(Form & map)
         {
-            slots.applyRoundBucketSize(map, slot);
-            const auto & stop = slots.growthStop(slot);
-            /// Another insert of this round filled a bucket of the slot above its limit: each key more takes a free cell that a
-            /// key search needs.
-            if (stop.growth_refused)
-                return false;
-            if (stop.growth_disabled && !rowsFitInRound(map, slot, bucket_rows, selector.size()))
-                args.growth_stop = &stop;
-        }
-        else
-            slots.reserveOnFirstInsert(map, slot);
+            const size_t bytes_before = map.getBufferSizeInBytes();
+            /// Also when an insert throws: the rows before it stay in the map, and `StorageJoin` keeps serving them.
+            SCOPE_EXIT({ add_bytes(map.getBufferSizeInBytes() - bytes_before, /*buffers=*/true); });
+            /// The single map takes the size of the round here, a partition at its first emplace of the round.
+            if constexpr (is_join_single_view<Form>)
+                if (rows.selector.size())
+                    map.prepareRound();
 
-        auto insert_part = [&](size_t begin, size_t end)
-        {
-            if (selector.isContinuousRange())
+            const ScatteredBlock::Selector & selector = rows.selector;
+            auto insert_part = [&](size_t begin, size_t end)
             {
-                args.rows = {.first = selector.getRange().first + begin, .size = end - begin};
-                return JoinBuild::insertKeys<Maps, /*row_list=*/false>(map, key_getter, args);
-            }
-            args.rows = {.rows = selector.getIndexes().getData().data() + begin, .size = end - begin};
-            return JoinBuild::insertKeys<Maps, /*row_list=*/true>(map, key_getter, args);
-        };
-
-        /// While the spill budget cannot hold what the arena may grow by, the part shrinks to half its rows, or to the rows that
-        /// still fit in the current chunk if they are fewer: those need no new chunk. A part of keys longer than the average can
-        /// grow the arena by more than it reserved: `add_bytes` counts the actual growth after the insert, and a round that
-        /// checks the budget stops after the block if the budget is then exhausted.
-        const size_t slot_rows = selector.size();
-        size_t begin = 0;
-        while (begin < slot_rows)
-        {
-            size_t part_rows = slot_rows - begin;
-            if (arena_bytes_of(1))
-            {
-                const auto max_growth
-                    = [&] { return arena.allocatedBytes() - arena_bytes_before + arenaGrowthBound(arena, arena_bytes_of(part_rows)); };
-                while (!reserve_arena(max_growth()))
+                if (selector.isContinuousRange())
                 {
-                    if (part_rows == 1)
-                        return false;
-                    const size_t fit_rows = arena.remainingSpaceInCurrentMemoryChunk() / arena_bytes_of(1);
-                    part_rows = std::max<size_t>(1, std::min(part_rows / 2, fit_rows));
+                    args.rows = {.first = selector.getRange().first + begin, .size = end - begin};
+                    return JoinBuild::insertKeys<Maps, /*row_list=*/false>(map, key_getter, args);
+                }
+                args.rows = {.rows = selector.getIndexes().getData().data() + begin, .size = end - begin};
+                return JoinBuild::insertKeys<Maps, /*row_list=*/true>(map, key_getter, args);
+            };
+
+            /// While the spill budget cannot hold what the arena may grow by, the part shrinks to half its rows, or to the rows
+            /// that still fit in the current chunk if they are fewer: those need no new chunk. A part of keys longer than the
+            /// average can grow the arena by more than it reserved: `add_bytes` counts the actual growth after the insert, and a
+            /// round that checks the budget stops after the block if the budget is then exhausted.
+            const size_t num_rows = selector.size();
+            size_t begin = 0;
+            while (begin < num_rows)
+            {
+                size_t part_rows = num_rows - begin;
+                if (arena_bytes_of(1))
+                {
+                    const auto max_growth
+                        = [&] { return arena.allocatedBytes() - arena_bytes_before + arenaGrowthBound(arena, arena_bytes_of(part_rows)); };
+                    while (!reserve_arena(max_growth()))
+                    {
+                        if (part_rows == 1)
+                        {
+                            result.capacity_limit_reached = true;
+                            return;
+                        }
+                        const size_t fit_rows = arena.remainingSpaceInCurrentMemoryChunk() / arena_bytes_of(1);
+                        part_rows = std::max<size_t>(1, std::min(part_rows / 2, fit_rows));
+                    }
+                }
+                const BuildResult part_result = insert_part(begin, begin + part_rows);
+                begin += part_rows;
+
+                result.is_inserted |= part_result.is_inserted;
+                result.all_values_unique &= part_result.all_values_unique;
+                if (part_result.capacity_limit_reached)
+                {
+                    result.capacity_limit_reached = true;
+                    return;
                 }
             }
-            const BuildResult part_result = insert_part(begin, begin + part_rows);
-            begin += part_rows;
+        });
 
-            result.is_inserted |= part_result.is_inserted;
-            result.all_values_unique &= part_result.all_values_unique;
-            if (part_result.capacity_limit_reached)
-                return false;
-        }
-        return true;
-    };
-
-    if (rows.selector.size())
-        result.capacity_limit_reached = !slots.insert(per_slot, insert_slot);
-
-    /// `emplaceWithPrefetch` takes a key getter that is not trivially copyable by reference, so these counts cover all slots.
+    /// `emplaceWithPrefetch` takes a key getter that is not trivially copyable by reference, so these counts cover all parts.
     if constexpr (requires { key_getter.hashed_keys; })
     {
         ProfileEvents::increment(ProfileEvents::JoinPackedStringKeysInline, key_getter.emplaced_keys - key_getter.hashed_keys);

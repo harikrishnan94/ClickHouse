@@ -33,29 +33,6 @@ extern const int UNSUPPORTED_JOIN_KEYS;
 namespace
 {
 
-HashJoin::Type toTwoLevelType(HashJoin::Type type)
-{
-    using Type = HashJoin::Type;
-
-    switch (type)
-    {
-        case Type::key8: return Type::two_level_key8;
-        case Type::key16: return Type::two_level_key16;
-        case Type::key32: return Type::two_level_key32;
-        case Type::key64: return Type::two_level_key64;
-        case Type::key_string: return Type::two_level_key_string;
-        case Type::key_fixed_string: return Type::two_level_key_fixed_string;
-        case Type::keys32: return Type::two_level_keys32;
-        case Type::keys64: return Type::two_level_keys64;
-        case Type::keys128: return Type::two_level_keys128;
-        case Type::keys256: return Type::two_level_keys256;
-        case Type::hashed: return Type::two_level_hashed;
-        case Type::key_packed_string: return Type::two_level_key_packed_string;
-        default:
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Hash join map type {} has no two-level variant", type);
-    }
-}
-
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wused-but-marked-unused"
 /// The 64-bit hash of a map key that `JoinKeySketch` takes.
@@ -148,7 +125,7 @@ private:
 }
 
 HashJoinTable::HashJoinTable(
-    Type key_class,
+    Type key_type_,
     Sizes key_sizes_,
     JoinKind kind,
     JoinStrictness strictness,
@@ -156,18 +133,95 @@ HashJoinTable::HashJoinTable(
     const HashJoinBuildLayout & layout,
     RobinHoodMode robin_hood_mode,
     HashTableGrowthBudget * growth_budget)
-    : key_type(layout.two_level ? toTwoLevelType(key_class) : key_class)
+    : key_type(key_type_)
     , key_sizes(std::move(key_sizes_))
-    , slots(layout.num_slots)
-    /// The two-level maps have the Robin Hood grower, except the direct-addressed ones, whose buckets a round never sizes.
-    , robin_hood_buckets(layout.two_level ? robin_hood_mode : RobinHoodMode::Never)
 {
     joinDispatchInit(kind, strictness, maps, maps_kind);
     std::visit([&](auto & maps_) { maps_.create(key_type, robin_hood_mode, growth_budget); }, maps);
+    if (layout.two_level)
+        usePartitions(BITS_FOR_PARTITIONS, robin_hood_mode, growth_budget);
+    /// The single form has no Robin Hood mode, see `JoinSingleMapGrower`.
+    robin_hood_buckets = isPartitioned() ? robin_hood_mode : RobinHoodMode::Never;
 
     arenas.reserve(layout.num_build_streams);
     for (size_t stream = 0; stream < layout.num_build_streams; ++stream)
         arenas.push_back(std::make_unique<Arena>());
+}
+
+void HashJoinTable::usePartitions(size_t partition_bits, RobinHoodMode robin_hood_mode, HashTableGrowthBudget * growth_budget)
+{
+    chassert(!isPartitioned() && keys() == 0);
+    auto to_partitions = [&]<typename Table>(std::shared_ptr<Table> & table)
+    {
+        if constexpr (is_join_map_forms<Table>)
+        {
+            table->partitioned = std::make_unique<typename Table::partitioned_type>(partition_bits, robin_hood_mode, growth_budget);
+            table->single.reset();
+            num_partitions = 1uz << partition_bits;
+        }
+    };
+    std::visit([&](auto & maps_) { maps_.visit(key_type, to_partitions); }, maps);
+}
+
+template <typename F>
+void HashJoinTable::visitStoredForm(F && f)
+{
+    std::visit(
+        [&](auto & maps_)
+        {
+            maps_.visit(
+                key_type,
+                [&]<typename Table>(const std::shared_ptr<Table> & table)
+                {
+                    if (!table)
+                        return;
+                    if constexpr (is_join_map_forms<Table>)
+                        table->visit(f);
+                    else
+                        f(*table);
+                });
+        },
+        maps);
+}
+
+void HashJoinTable::setRoundBucketSize(size_t cells, bool robin_hood, bool may_grow)
+{
+    setFormsRoundSize({.cells = cells, .max_fill_percent = roundMaxFillPercent(cells, robin_hood), .robin_hood = robin_hood}, may_grow);
+}
+
+void HashJoinTable::leaveRoundUnsized() { setFormsRoundSize({.unsized_keys = min_round_keys}, /*may_grow=*/true); }
+
+void HashJoinTable::setFormsRoundSize(const JoinRoundSize & size, bool may_grow)
+{
+    round_refuses_growth = !may_grow;
+    visitStoredForm(
+        [&]<typename Form>(Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form> || is_join_single_view<Form>)
+                form.setRoundSize(size, may_grow);
+        });
+}
+
+void HashJoinTable::publishPartitionDescriptors()
+{
+    visitStoredForm(
+        [&]<typename Form>(Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form>)
+                form.publishPartitionDescriptors();
+        });
+}
+
+size_t HashJoinTable::createMissingPartition(size_t p)
+{
+    size_t bytes = 0;
+    visitStoredForm(
+        [&]<typename Form>(Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form>)
+                bytes = form.createMissingPartition(p);
+        });
+    return bytes;
 }
 
 void HashJoinTable::setArenaChunkBytes(size_t bytes)
@@ -277,38 +331,69 @@ void insertKey(MutableColumns & columns, const KeyLayout & layout, std::string_v
 
 }
 
-void HashJoinTable::freezeForProbing()
+template <HashJoin::Type TYPE, typename Maps>
+void HashJoinTable::collapsePartitions(Maps & maps_)
 {
-    amac_support = AmacSupport::Unsupported;
-    auto finish_fill = [&]<typename Table>(const std::shared_ptr<Table> & table)
+    auto & table = *maps_.template mapOf<TYPE>();
+    if (!table.partitioned)
+        return;
+
+    using Table = std::decay_t<decltype(table)>;
+    auto single = std::make_unique<typename Table::single_type>();
+    auto & view = *table.partitioned;
+    for (size_t p = 0; p < view.numPartitions(); ++p)
     {
-        if (!table)
-            return;
-        table->computeBucketPrefix();
-        if constexpr (is_partitioned_fixed_table<Table>)
-            table->restoreMinMaxOptimization();
-        else
+        auto * map = view.partitionOrNull(p);
+        if (!map)
+            continue;
+        for (auto it = map->begin(), end = map->end(); it != end; ++it)
         {
-            static_assert(Table::NUM_BUCKETS <= NUM_HASH_TABLE_BUCKETS);
-            for (size_t i = 0; i < Table::NUM_BUCKETS; ++i)
-                bucket_is_robin_hood[i] = table->isRobinHood(i);
-            has_robin_hood_buckets = std::ranges::contains(bucket_is_robin_hood, true);
-            /// AMAC does its own prefetching, so `auto` uses the ordinary prefetch threshold.
-            amac_support
-                = table->getBufferSizeInBytes() > getMinBytesForPrefetchInJoin() ? AmacSupport::LargeTable : AmacSupport::SmallTable;
+            typename Table::single_type::LookupResult res;
+            bool inserted = false;
+            /// `emplace` keeps the min and max keys, which bound the walk over the cells.
+            single->emplace(it->getKey(), res, inserted);
+            if constexpr (Maps::has_mapped)
+                res->getMapped() = std::move(it->getMapped());
         }
-    };
-    std::visit([&](auto & maps_) { maps_.visit(key_type, finish_fill); }, maps);
+    }
+    table.single = std::move(single);
+    table.partitioned.reset();
+    num_partitions = 1;
 }
 
-void HashJoinTable::computeBucketPrefixes()
+void HashJoinTable::freezeForProbing()
 {
-    auto compute = []<typename Table>(const std::shared_ptr<Table> & table)
-    {
-        if (table)
-            table->computeBucketPrefix();
-    };
-    std::visit([&](auto & maps_) { maps_.visit(key_type, compute); }, maps);
+    std::visit(
+        [&](auto & maps_)
+        {
+            if (key_type == Type::key8)
+                collapsePartitions<Type::key8>(maps_);
+            else if (key_type == Type::key16)
+                collapsePartitions<Type::key16>(maps_);
+        },
+        maps);
+
+    amac_support = AmacSupport::Unsupported;
+    bucket_is_robin_hood.fill(false);
+    robin_hood_summary = JoinRobinHoodSummary::None;
+    visitStoredForm(
+        [&]<typename Form>(Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form> || is_join_single_view<Form>)
+            {
+                form.freeze();
+                if constexpr (is_join_partitioned_view<Form>)
+                    robin_hood_summary = form.robinHoodSummary();
+                else
+                {
+                    static_assert(!GrowerWithRobinHood<typename Form::grower_type>, "The single form has no Robin Hood mode");
+                    /// AMAC does its own prefetching, so `auto` uses the ordinary prefetch threshold. The partitioned form has no
+                    /// AMAC lookup, so it stays `Unsupported` and its probe takes the plain finder.
+                    amac_support
+                        = form.getBufferSizeInBytes() > getMinBytesForPrefetchInJoin() ? AmacSupport::LargeTable : AmacSupport::SmallTable;
+                }
+            }
+        });
 }
 
 size_t HashJoinTable::bufferBytes() const
@@ -325,31 +410,51 @@ size_t HashJoinTable::cellSize() const
 {
     return std::visit(
         [&](const auto & maps_)
-        { return maps_.visit(key_type, []<typename Table>(const std::shared_ptr<Table> &) { return sizeof(typename Table::cell_type); }); },
+        {
+            return maps_.visit(
+                key_type,
+                [&]<typename Table>(const std::shared_ptr<Table> &) -> size_t
+                {
+                    if constexpr (is_join_map_forms<Table>)
+                        return isPartitioned() ? sizeof(typename Table::partitioned_type::cell_type)
+                                               : sizeof(typename Table::single_type::cell_type);
+                    else
+                        return sizeof(typename Table::cell_type);
+                });
+        },
         maps);
 }
 
 size_t HashJoinTable::roundBuckets() const
 {
+    if (isPartitioned())
+        return num_partitions;
     return std::visit(
         [&](const auto & maps_)
         {
             return maps_.visit(
                 key_type,
                 []<typename Table>(const std::shared_ptr<Table> &) -> size_t
-                {
-                    if constexpr (is_partitioned_fixed_table<Table>)
-                        return 0;
-                    else
-                        return Table::NUM_BUCKETS;
-                });
+                { return is_join_single_view<typename detail::JoinFormsOf<Table>::Single> ? 1 : 0; });
         },
         maps);
 }
 
+void HashJoinTable::setPartitionCount(size_t partitions)
+{
+    chassert(isPartitioned() && keys() == 0 && std::has_single_bit(partitions));
+    visitStoredForm(
+        [&]<typename Form>(Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form>)
+                form.setPartitionBits(std::countr_zero(partitions));
+        });
+    num_partitions = partitions;
+}
+
 size_t HashJoinTable::scatterBytes(size_t rows, size_t block_rows) const
 {
-    if (slots.size() <= 1 || !rows)
+    if (!isPartitioned() || !rows)
         return 0;
     return std::visit(
         [&](const auto & maps_)
@@ -359,7 +464,7 @@ size_t HashJoinTable::scatterBytes(size_t rows, size_t block_rows) const
                 [&]<Type TYPE>() -> size_t
                 {
                     using Map = JoinMapOf<TYPE, Maps>;
-                    /// The slot of each row and the selectors of the slots, see `scatterBySlot`.
+                    /// The slot of each row and the selectors of the slots.
                     size_t bytes = rows * (sizeof(UInt32) + sizeof(UInt64));
                     /// Count the key and both skip masks that `buildAllKeys` holds for an indexed selector.
                     if constexpr (PreparedKeyGetter<typename KeyGetterForType<TYPE, Map>::Type>)
@@ -374,17 +479,17 @@ size_t HashJoinTable::grownBucketCells(size_t keys) const
 {
     if (roundBuckets() == 1)
     {
-        HashJoin::JoinHashTableGrowerSingleLevel grower;
-        grower.set(BuildSlots::min_keys_per_bucket);
+        JoinSingleMapGrower grower;
+        grower.set(min_round_keys);
         while (grower.overflow(keys))
             grower.increaseSize();
         return grower.bufSize();
     }
 
-    HashJoin::JoinTwoLevelHashTableGrower grower;
+    JoinPartitionGrower grower;
     /// With `OnMemoryPressure` a bucket switches to the Robin Hood mode only when the budget says so, which a plan cannot know.
     grower.setRobinHoodMode(robin_hood_buckets == RobinHoodMode::Always ? RobinHoodMode::Always : RobinHoodMode::Never, nullptr);
-    grower.set(BuildSlots::min_keys_per_bucket);
+    grower.set(min_round_keys);
     while (grower.overflow(keys))
         grower.increaseSize();
     return grower.isRobinHood() ? 0 : grower.bufSize();
@@ -516,7 +621,7 @@ bool HashJoinTable::tryConvertToFixedHashMapImpl(Maps & maps_)
 
     constexpr bool is_32 = std::is_same_v<Key, UInt32>;
     constexpr Type source_type = is_32 ? Type::key32 : Type::key64;
-    auto & source_map = *maps_.template mapOf<source_type>();
+    auto & source_map = *maps_.template mapOf<source_type>()->single;
 
     if (source_map.empty() || source_map.size() > MAX_RANGE)
         return false;
@@ -592,6 +697,9 @@ bool HashJoinTable::tryConvertToFixedHashMapImpl(Maps & maps_)
 
 bool HashJoinTable::tryConvertToFixedHashMap(bool is_signed)
 {
+    /// The parallel layout never converts, see `HashJoin::canConvertToFixedHashMap`.
+    if (isPartitioned())
+        return false;
     return std::visit(
         [&](auto & maps_)
         {
@@ -612,6 +720,16 @@ bool HashJoinTable::tryConvertToFixedHashMap(bool is_signed)
 
 namespace
 {
+
+/// The direct-addressed map of a `key8` or `key16` table, sharing ownership of the table. `nullptr` for a missing or partitioned
+/// table.
+template <typename Forms>
+std::shared_ptr<const typename Forms::single_type> directAddressedMap(const std::shared_ptr<Forms> & forms)
+{
+    if (!forms || forms->isPartitioned())
+        return nullptr;
+    return {forms, forms->single.get()};
+}
 
 /// Defensive check that T (= common_type) can hold every value of BuildKey.
 /// `getLeastSupertype` guarantees this in normal flow; this catches contract violations
@@ -737,10 +855,10 @@ SharedFixedHashTableRuntimeFilter::ProbeFn HashJoinTable::makeSharedRuntimeFilte
                 switch (key_type)
                 {
                     case Type::key8:
-                        dispatch.template operator()<Int8, UInt8>(map.key8, 0, 1ULL << 8);
+                        dispatch.template operator()<Int8, UInt8>(directAddressedMap(map.key8), 0, 1ULL << 8);
                         break;
                     case Type::key16:
-                        dispatch.template operator()<Int16, UInt16>(map.key16, 0, 1ULL << 16);
+                        dispatch.template operator()<Int16, UInt16>(directAddressedMap(map.key16), 0, 1ULL << 16);
                         break;
                     case Type::range8_key32:
                         dispatch.template operator()<Int32, UInt32>(map.range8_key32, key_range.min_key, key_range.size);
@@ -777,18 +895,19 @@ SharedFixedHashTableRuntimeFilter::ProbeFn HashJoinTable::makeSharedRuntimeFilte
 namespace
 {
 
-/// Calls `f(map)` on the `ASOF` map of type `type` if its buckets have buffers of their own. That leaves out a
-/// `PartitionedFixedHashTable`, which has one buffer for all its buckets, and a map with one bucket, which has nothing to split.
+/// Calls `f(view)` on the partitioned form of the `ASOF` map of type `type`, if it has one.
 template <typename F>
-void visitAsofMapWithBucketBuffers(const HashJoin::MapsVariant & maps, HashJoin::Type type, F && f)
+void visitAsofPartitionedView(const HashJoin::MapsVariant & maps, HashJoin::Type type, F && f)
 {
     if (const auto * asof_maps = std::get_if<HashJoin::MapsAsof>(&maps))
-        asof_maps->visit(type, [&]<typename Table>(const std::shared_ptr<Table> & map)
-        {
-            if constexpr (!is_partitioned_fixed_table<Table> && Table::NUM_BUCKETS > 1)
-                if (map)
-                    f(*map);
-        });
+        asof_maps->visit(
+            type,
+            [&]<typename Table>(const std::shared_ptr<Table> & table)
+            {
+                if constexpr (is_join_map_forms<Table>)
+                    if (table && table->partitioned)
+                        f(*table->partitioned);
+            });
 }
 
 }
@@ -796,25 +915,33 @@ void visitAsofMapWithBucketBuffers(const HashJoin::MapsVariant & maps, HashJoin:
 HashJoinTable::ParallelClearWork HashJoinTable::parallelClearWork() const
 {
     ParallelClearWork work;
-    visitAsofMapWithBucketBuffers(maps, key_type, [&]<typename Table>(const Table & map)
-    {
-        work.buckets += Table::NUM_BUCKETS;
-        work.keys += map.size();
-    });
+    visitAsofPartitionedView(
+        maps,
+        key_type,
+        [&](const auto & view)
+        {
+            work.partitions += view.numPartitions();
+            work.keys += view.size();
+        });
     return work;
 }
 
 void HashJoinTable::clearInParallel(size_t num_jobs, absl::FunctionRef<void(std::function<void()>)> schedule)
 {
-    visitAsofMapWithBucketBuffers(maps, key_type, [&]<typename Table>(Table & table)
-    {
-        for (size_t first_bucket = 0; first_bucket < num_jobs; ++first_bucket)
-            schedule([&table, first_bucket, num_jobs]
-            {
-                for (size_t bucket = first_bucket; bucket < Table::NUM_BUCKETS; bucket += num_jobs)
-                    table.impls[bucket].clearAndShrink();
-            });
-    });
+    visitAsofPartitionedView(
+        maps,
+        key_type,
+        [&](auto & view)
+        {
+            for (size_t first = 0; first < num_jobs; ++first)
+                schedule(
+                    [&view, first, num_jobs]
+                    {
+                        for (size_t p = first; p < view.numPartitions(); p += num_jobs)
+                            if (auto * map = view.partitionOrNull(p))
+                                map->clearAndShrink();
+                    });
+        });
 }
 
 void HashJoinTable::releaseMaps()

@@ -153,7 +153,7 @@ double planBucketKeys(const HashJoinTable & table, size_t keys)
     const size_t buckets = table.roundBuckets();
     const double keys_per_bucket = static_cast<double>(keys) / static_cast<double>(buckets);
     return std::max(
-        keys_per_bucket + (buckets > 1 ? 4 * std::sqrt(keys_per_bucket) : 0), static_cast<double>(BuildSlots::min_keys_per_bucket));
+        keys_per_bucket + (buckets > 1 ? 4 * std::sqrt(keys_per_bucket) : 0), static_cast<double>(HashJoinTable::min_round_keys));
 }
 
 /// The cells of each bucket that a round plans for `keys` keys in `table`, and whether the buckets take the Robin Hood mode for
@@ -352,18 +352,16 @@ static HashJoin::Type mergeJoinMethods(HashJoin::Type lhs, HashJoin::Type rhs)
 {
     using Type = HashJoin::Type;
 
-    /// Rank within a packing family (single-level and two-level are ranked separately); 0 = not a
-    /// packed fixed-key map. Within one join all disjuncts are the same level, so two packed types
-    /// being merged always belong to the same family.
+    /// Rank of a packed fixed-key map; 0 = not one.
     auto packed_rank = [](Type type) -> int
     {
         switch (type)
         {
-            case Type::keys32: case Type::two_level_keys32:   return 1;
-            case Type::keys64: case Type::two_level_keys64:   return 2;
-            case Type::keys128: case Type::two_level_keys128: return 3;
-            case Type::keys256: case Type::two_level_keys256: return 4;
-            default:                                          return 0;
+            case Type::keys32: return 1;
+            case Type::keys64: return 2;
+            case Type::keys128: return 3;
+            case Type::keys256: return 4;
+            default: return 0;
         }
     };
 
@@ -2290,8 +2288,8 @@ HashJoin::~HashJoin()
         if (build_phase_finished)
         {
             /// A parallel build of a fixed-key map leaves no entry: the size of such a map does not depend on its rows.
-            if (stats_collecting_params.build.isCollectionAndUseEnabled() && keyType() != Type::two_level_key8
-                && keyType() != Type::two_level_key16)
+            if (stats_collecting_params.build.isCollectionAndUseEnabled()
+                && !(build_layout.two_level && (keyType() == Type::key8 || keyType() == Type::key16)))
             {
                 if (const auto ht_size = getTotalRowCount())
                     getHashTablesStatistics<HashJoinEntry>().update(
@@ -2364,18 +2362,18 @@ HashJoin::RightTableData::~RightTableData()
         spliceBuildStreamLists();
         auto & stored = build_streams.front();
         const size_t num_blocks = stored.columns.size();
-        size_t num_asof_buckets = 0;
+        size_t num_asof_partitions = 0;
         size_t num_asof_keys = 0;
         for (const auto & table : tables)
         {
             const auto work = table->parallelClearWork();
-            num_asof_buckets += work.buckets;
+            num_asof_partitions += work.partitions;
             num_asof_keys += work.keys;
         }
         /// Every stored block has the columns of `sample_block`, though a row store keeps several of them in one buffer.
         const size_t num_objects = num_blocks * sample_block.columns() + stored.nullmaps.size() + num_asof_keys;
         /// The planner gives one build stream to a join with the serial layout or with one thread, so its table is freed serially.
-        const size_t num_threads = std::min(build_streams.size(), num_blocks + num_asof_buckets);
+        const size_t num_threads = std::min(build_streams.size(), num_blocks + num_asof_partitions);
         if (num_threads <= 1 || num_objects < PARALLEL_DESTROY_THRESHOLD_OBJECTS)
             return;
 
@@ -2436,8 +2434,9 @@ void HashJoin::RightTableData::spliceBuildStreamLists()
 ///   - map offsetInternal saved in used_flags for single disjuncts
 ///   - flags in BlockWithFlags for multiple disjuncts
 ///
-/// For parallel iteration over two-level hash maps, bucket_idx and num_buckets
-/// can be specified to process only buckets where (bucket % num_buckets == bucket_idx)
+/// Streams `bucket_idx` of `num_buckets` scan in parallel. Each takes its slice of the partitions, or of the cells when there
+/// are fewer partitions than streams, see `HashJoinTable::scanNotJoined`. Only stream 0 scans the single form. With a flag per
+/// row, a stream takes the right blocks whose `block_no % num_buckets` is `bucket_idx`.
 class NotJoinedHash final : public NotJoinedBlocks::RightColumnsFiller
 {
 public:
@@ -3021,11 +3020,13 @@ void HashJoin::tryRerangeRightTableData()
 bool HashJoin::canConvertToFixedHashMap() const
 {
     return !conversion_to_fixed_hash_map_attempted && data && data->rows_to_join && table_join->enableJoinFixedHashTableConversion()
-        && (keyType() == Type::key32 || keyType() == Type::key64) && table_join->oneDisjunct() && strictness != JoinStrictness::Asof;
+        && (keyType() == Type::key32 || keyType() == Type::key64) && table_join->oneDisjunct() && strictness != JoinStrictness::Asof
+        && !data->tables.front()->isPartitioned();
 }
 
-/// The build leaves two things unset that probing reads: cell prefix sums, and the min/max
-/// bounds a direct-addressed map keeps off while concurrent inserts could race. Call after the last insert.
+/// Moves the `UInt8` and `UInt16` keys of the parallel layout from the partitions into the direct-addressed map, and sets what
+/// the lookups read: the published partitions, or the bucket fields of the single map for the AMAC lookup. Call after the last
+/// insert.
 void HashJoin::freezeMapsForProbing()
 {
     for (auto & table : data->tables)
@@ -3284,6 +3285,19 @@ size_t HashJoin::findNewKeyRows(
     disjunct.skip = skip;
     const size_t end = join_mask.getSize();
     chassert(key_columns.empty() || key_columns.front()->size() == end);
+    /// A table has no published partitions before the end of its first round, see `closeRound`.
+    if (!data->tables.front()->keys())
+    {
+        size_t new_keys = 0;
+        for (size_t row = 0; row < end; ++row)
+        {
+            const bool new_key = !(skip && skip[row]);
+            new_keys += new_key;
+            if (new_key_rows)
+                (*new_key_rows)[row] = new_key;
+        }
+        return new_keys;
+    }
     const auto mode = JoinProbe::FindKeysMode::Words;
     const JoinProbe::FindKeysFn find_keys = getMapsKind() == JoinMapsKind::Set
         ? JoinProbe::selectFindKeys<MapsSet, JoinProbe::PrefetchingLookup>(keyType(), mode, /*fast_path=*/!skip)
@@ -3820,8 +3834,8 @@ std::unique_ptr<HashJoin::BuildRound> HashJoin::takeWaitingBlocks()
             round->blocks.push_back({.waiting = std::move(block), .stream = stream});
         waiting.clear();
     }
-    /// A table of one slot takes one insert at a time.
-    round->max_workers = build_layout.num_slots > 1 ? std::min(data->build_streams.size(), num_blocks) : 1;
+    /// The tables take one insert at a time.
+    round->max_workers = 1;
     return round;
 }
 
@@ -4149,10 +4163,16 @@ size_t HashJoin::closeRound(BuildRound & round, bool repeated)
     round.timer.reset();
     auto & state = *delayed;
     state.rounds_closed.fetch_add(1, std::memory_order_release);
-    /// The lookups of `findNewKeyRows` read the cell numbers of a two-level map. Also after a round that stopped or threw:
-    /// other streams may look keys up until the join switches or the query stops.
-    if (repeated && canFilterKnownKeys())
-        data->tables.front()->computeBucketPrefixes();
+    /// The lookups of `findNewKeyRows` read only published partitions. Also after a round that stopped or threw: other streams
+    /// may look keys up until the join switches or the query stops.
+    for (auto & table : data->tables)
+    {
+        /// The publish creates the partitions that no insert reached, at the smallest size, so no insert counted them.
+        const size_t bytes_before = table->bufferBytes();
+        table->publishPartitionDescriptors();
+        if (const size_t created = table->bufferBytes() - bytes_before)
+            data->addPooledBytes(data->bucket_bytes, data->table_reserve, created);
+    }
     /// A round that stopped early hands the blocks that it did not insert whole over to another algorithm.
     const bool stopped_early = round.stopped(state);
     size_t not_reached = 0;

@@ -2114,6 +2114,7 @@ The server successfully detected this situation and will download merged part fr
     M(HashJoinSketchKeysMicroseconds, "Time hash joins spent on the pass over the keys of each right block when it was added, summed over the build streams. The pass adds the keys to the estimate of the number of distinct keys.", ValueType::Microseconds) \
     M(HashJoinBuildRounds, "Number of rounds of hash joins. A round inserts the waiting right blocks into the hash tables, and sizes the tables for the number of keys it estimates. It does not size a fixed-size table, such as the one for a key of one or two bytes. Nor does it size the tables of a join with `OR` in its `ON` clause, or of a round that could take the join to `max_bytes_in_join`: these grow as the keys come. A round that has no room for its tables under the spill threshold or the memory limits counts too, and inserts nothing.", ValueType::Number) \
     M(HashJoinBuildRoundMicroseconds, "Elapsed time of the rounds of hash joins (see `HashJoinBuildRounds`).", ValueType::Microseconds) \
+    M(HashJoinPartitionTableResizes, "Number of times a partition hash table doubled in size during a hash join build with the parallel layout.", ValueType::Number) \
     \
     M(JoinBuildRowStoreMicroseconds, "Elapsed time transforming the right JOIN side payload into row-major format.", ValueType::Microseconds) \
     \

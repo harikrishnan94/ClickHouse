@@ -906,7 +906,7 @@ Functions selectFunctions(HashJoin::Type key_type, Tables tables, bool fast_path
     const size_t num_disjuncts = tables.size();
     const bool need_filter = added.need_filter;
     const bool use_amac = num_disjuncts == 1 && rows && tables.front()->shouldUseAmacLookup(added.amac_mode);
-    const bool robin_hood = use_amac && tables.front()->hasRobinHoodBuckets();
+    const bool robin_hood = use_amac && tables.front()->robinHoodSummary() != JoinRobinHoodSummary::None;
     Functions functions;
     /// A template, so that it is instantiated only where it is called. An ASOF join never calls it, so its file does not
     /// instantiate `selectFindKeys` for `MapsAsof`.
