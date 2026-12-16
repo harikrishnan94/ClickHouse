@@ -405,13 +405,10 @@ void HashJoinTable::freezeForProbing()
                 if constexpr (is_join_partitioned_view<Form>)
                     robin_hood_summary = form.robinHoodSummary();
                 else
-                {
                     static_assert(!GrowerWithRobinHood<typename Form::grower_type>, "The single form has no Robin Hood mode");
-                    /// AMAC does its own prefetching, so `auto` uses the ordinary prefetch threshold. The partitioned form has no
-                    /// AMAC lookup, so it stays `Unsupported` and its probe takes the plain finder.
-                    amac_support
-                        = form.getBufferSizeInBytes() > getMinBytesForPrefetchInJoin() ? AmacSupport::LargeTable : AmacSupport::SmallTable;
-                }
+                /// AMAC does its own prefetching, so `auto` uses the ordinary prefetch threshold.
+                amac_support
+                    = form.getBufferSizeInBytes() > getMinBytesForPrefetchInJoin() ? AmacSupport::LargeTable : AmacSupport::SmallTable;
             }
         });
 }
