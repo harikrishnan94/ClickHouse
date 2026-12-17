@@ -17,6 +17,11 @@ extern const Event JoinPackedStringKeysInline;
 extern const Event JoinPackedStringKeysHashed;
 }
 
+namespace DB::ErrorCodes
+{
+extern const int LOGICAL_ERROR;
+}
+
 namespace DB::JoinPartitionedBuild
 {
 namespace detail
