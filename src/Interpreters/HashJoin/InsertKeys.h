@@ -1,6 +1,5 @@
 #pragma once
 
-#include <Columns/ColumnLowCardinality.h>
 #include <Interpreters/HashJoin/HashJoinTable.h>
 #include <Interpreters/JoinUtils.h>
 #include <Interpreters/RowRefs.h>
@@ -8,7 +7,7 @@
 #include <base/scope_guard.h>
 
 #include <atomic>
-#include <cmath>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -211,7 +210,10 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
             {
                 Mapped * time_series_map = &emplace_result.getMapped();
                 if (emplace_result.isInserted())
-                    time_series_map = new (time_series_map) Mapped(createAsofRowRef(asof_type, asof_inequality));
+                {
+                    time_series_map = new (time_series_map) Mapped();
+                    *time_series_map = createAsofRowRef(asof_type, asof_inequality);
+                }
                 (*time_series_map)->insert(*asof_column, block_no, ind);
             }
             else if constexpr (std::is_same_v<Maps, HashJoin::MapsOne>)
@@ -313,26 +315,6 @@ BuildResult HashJoinTable::insertTyped(
     if constexpr (!SetJoinMaps<Maps>)
         result.is_inserted = !std::is_same_v<Maps, HashJoin::MapsOne>;
 
-    /// What a row can add to the arena: a row-list node, see `RowRefList::insert`, aligned after a string, and its new string
-    /// key, copied whole. Each row counts the average bytes per row of the key columns. A `LowCardinality` column leaves a
-    /// shared dictionary out of its bytes, so its rows count the average value of its dictionary instead.
-    constexpr size_t node_bytes = std::is_same_v<Maps, HashJoin::MapsAll> ? sizeof(RowRefList::Batch) + alignof(RowRefList::Batch) - 1 : 0;
-    constexpr bool copies_keys = copiesKeysToArena(TYPE);
-    double key_bytes_per_row = 0;
-    if constexpr (copies_keys)
-    {
-        for (const auto * column : rows.key_columns)
-        {
-            const IColumn * values = column;
-            if (const auto * low_cardinality = typeid_cast<const ColumnLowCardinality *>(column))
-                values = low_cardinality->getDictionary().getNestedNotNullableColumn().get();
-            if (const size_t num_values = values->size())
-                key_bytes_per_row += static_cast<double>(values->byteSize()) / static_cast<double>(num_values);
-        }
-    }
-    const auto arena_bytes_of = [&](size_t num_rows)
-    { return num_rows * node_bytes + static_cast<size_t>(std::ceil(static_cast<double>(num_rows) * key_bytes_per_row)); };
-
     visitFormOf<TYPE, Maps>(
         *this,
         [&]<typename Form>(Form & map)
@@ -357,28 +339,39 @@ BuildResult HashJoinTable::insertTyped(
                 return JoinBuild::insertKeys<Maps, /*row_list=*/true>(map, key_getter, args);
             };
 
-            /// While the spill budget cannot hold what the arena may grow by, the part shrinks to half its rows, or to the rows
-            /// that still fit in the current chunk if they are fewer: those need no new chunk. A part of keys longer than the
-            /// average can grow the arena by more than it reserved: `add_bytes` counts the actual growth after the insert, and a
-            /// round that checks the budget stops after the block if the budget is then exhausted.
             const size_t num_rows = selector.size();
             size_t begin = 0;
+            size_t next_rows = num_rows;
             while (begin < num_rows)
             {
-                size_t part_rows = num_rows - begin;
-                if (arena_bytes_of(1))
+                size_t part_rows = std::min(next_rows, num_rows - begin);
+                constexpr bool copies_keys = copiesKeysToArena(TYPE);
+                if constexpr (copies_keys || std::is_same_v<Maps, HashJoin::MapsAll>)
                 {
-                    const auto max_growth
-                        = [&] { return arena.allocatedBytes() - arena_bytes_before + arenaGrowthBound(arena, arena_bytes_of(part_rows)); };
-                    while (!reserve_arena(max_growth()))
+                    if (settings.check_spill_budget)
                     {
-                        if (part_rows == 1)
+                        const bool filtered = rows.null_map || rows.join_mask.getKind() != JoinCommon::JoinMask::Kind::AllTrue;
+                        const auto key_size = [&](size_t i) -> std::optional<size_t>
+                        {
+                            const size_t row = selector[begin + i];
+                            if ((rows.null_map && (*rows.null_map)[row]) || rows.join_mask.isRowFiltered(row))
+                                return {};
+                            if constexpr (copies_keys)
+                            {
+                                auto holder = key_getter.getKeyHolder(row, arena);
+                                return keyHolderGetKey(holder).size();
+                            }
+                            return 0;
+                        };
+                        part_rows = reserveJoinArenaRows<Maps, copies_keys>(
+                            arena, arena_bytes_before, part_rows, std::numeric_limits<size_t>::max(), filtered, key_size, reserve_arena);
+                        if (!part_rows)
                         {
                             result.capacity_limit_reached = true;
                             return;
                         }
-                        const size_t fit_rows = arena.remainingSpaceInCurrentMemoryChunk() / arena_bytes_of(1);
-                        part_rows = std::max<size_t>(1, std::min(part_rows / 2, fit_rows));
+                        /// Bound rescans of the remaining string lengths when only a short prefix fits.
+                        next_rows = 2 * part_rows;
                     }
                 }
                 const BuildResult part_result = insert_part(begin, begin + part_rows);

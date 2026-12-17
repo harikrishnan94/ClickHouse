@@ -47,6 +47,39 @@ constexpr bool copiesKeysToArena(HashJoin::Type type)
     }
 }
 
+/// `key_size` returns no value for a skipped row. Reserve cumulative growth since `arena_before`.
+/// A single row may exceed `slice_limit` but still needs a reservation.
+template <typename Maps, bool copies_keys, typename KeySize, typename Reserve>
+size_t reserveJoinArenaRows(
+    const Arena & arena, size_t arena_before, size_t rows, size_t slice_limit, bool filtered, KeySize && key_size, Reserve && reserve)
+{
+    constexpr bool stores_lists = std::is_same_v<Maps, HashJoin::MapsAll>;
+    constexpr size_t node_bytes = stores_lists ? sizeof(RowRefList::Batch) + alignof(RowRefList::Batch) : 0;
+    static_assert(stores_lists || copies_keys);
+
+    while (rows)
+    {
+        size_t inserted = rows;
+        size_t bytes = 0;
+        if (copies_keys || filtered)
+        {
+            for (size_t i = 0; i < rows; ++i)
+            {
+                if (const auto size = key_size(i))
+                    bytes = JoinSpillBudget::add(bytes, *size);
+                else
+                    --inserted;
+            }
+        }
+        bytes = JoinSpillBudget::add(bytes, inserted * node_bytes);
+        const size_t growth = arena.estimateGrowthMemory(inserted * (stores_lists && copies_keys ? 2 : 1), bytes);
+        if ((growth <= slice_limit || rows == 1) && reserve(JoinSpillBudget::add(arena.allocatedBytes() - arena_before, growth)))
+            return rows;
+        rows /= 2;
+    }
+    return 0;
+}
+
 /// Check if the hash table type supports the prefetch interface.
 template <typename Map, typename KeyHolder>
 concept HasPrefetchMemberFunc = requires
@@ -229,9 +262,8 @@ public:
     /// Where a walk over the cells resumes.
     using Cursor = std::any;
 
-    /// With the parallel `layout` the table has `NUM_HASH_TABLE_BUCKETS` partitions, except for a `LowCardinality` key.
-    /// `robin_hood_mode` says when the partitions switch to the Robin Hood mode; with `RobinHoodMode::OnMemoryPressure` they ask
-    /// `growth_budget`, which must outlive the table.
+    /// The parallel layout partitions all keys except `LowCardinality`. In `RobinHoodMode::OnMemoryPressure`,
+    /// `growth_budget` must outlive the table.
     HashJoinTable(
         Type key_type_,
         Sizes key_sizes_,
@@ -268,6 +300,7 @@ public:
     size_t arenaBytes() const;
     /// Sets the size up to which the arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
     void setArenaChunkBytes(size_t bytes);
+    size_t arenaChunkBytes() const { return arena_chunk_bytes; }
     /// Moves out the arenas that hold memory. They are freed when the caller drops the result.
     std::vector<std::unique_ptr<Arena>> releaseArenas();
 
@@ -287,6 +320,7 @@ public:
         bool any_take_last_row;
         bool enable_software_prefetch;
         bool must_keep_right_blocks;
+        bool check_spill_budget;
         std::optional<TypeIndex> asof_type;
         ASOFJoinInequality asof_inequality;
     };
@@ -294,11 +328,9 @@ public:
     /// Inserts `rows` in order. No other insert into the table runs meanwhile. Keys and row lists go to the arena of build
     /// stream `stream`. Calls `add_bytes(bytes, true)` after the insert with the growth of the buffers of the maps, the size
     /// that a map takes at its first insert of the round included, also when it throws, and `add_bytes(bytes, false)` with
-    /// the growth of the arena. Before it inserts rows that can allocate in the arena, it calls `reserve_arena(bytes)` with
-    /// what the arena can have grown by during this insert once they are in, estimated from the average key bytes per row of
-    /// the block. If that returns false, it tries fewer rows, and stops before a row that does not fit. In a round that
-    /// refuses the growth, it stops after the row whose new key fills its map above the fill limit. Either stop sets
-    /// `BuildResult::capacity_limit_reached`.
+    /// the growth of the arena. In checked rounds, `reserve_arena` must cover cumulative arena growth, including the selected
+    /// strings. On refusal, `insert` retries with fewer rows and stops before the first row that cannot fit. If a map cannot
+    /// grow, it stops after the row that exceeds the fill limit. Both stops set `BuildResult::capacity_limit_reached`.
     /// Defined in `InsertKeys.h` and instantiated in `InsertKeysMaps*.cpp`, one file per map.
     template <typename Maps>
     BuildResult insert(
@@ -317,8 +349,7 @@ public:
     /// which has all its cells from the start.
     size_t roundBuckets() const;
 
-    /// Gives the partitioned form `partitions` partitions, a power of 2 from 2 to `2^15`, in place of the `NUM_HASH_TABLE_BUCKETS`
-    /// that it has empty from the constructor. Call once, before the first round, while no insert runs.
+    /// Set a power-of-two partition count from 2 through `2^15` once before the first round. `sketchKeys` may run concurrently.
     void setPartitionCount(size_t partitions);
 
     /// Each map that the next round inserts into gets at least `cells` cells at its first insert of the round, in the Robin Hood
@@ -349,10 +380,6 @@ public:
     {
         return robin_hood || robinHoodBucket(cells) ? JoinPartitionGrower::robin_hood_max_fill_percent : round_max_fill_percent;
     }
-
-    /// Estimates routing and selector bytes for `rows` selected rows, plus prepared keys and skip masks for `block_rows` source rows.
-    /// Returns zero without scatter. Excludes packed `keysN` arrays and temporary buffers used to hash composite keys.
-    size_t scatterBytes(size_t rows, size_t block_rows) const;
 
     /// The cells that a partition that reserved `min_round_keys` keys grows to while `keys` keys come, 0 if it ends in the Robin
     /// Hood mode. For the single form, the cells that its map, with `JoinSingleMapGrower`, grows to. The plans of the rounds read
@@ -435,6 +462,17 @@ public:
     size_t bufferBytes() const;
     size_t bufferSizeInCells() const;
     size_t cellSize() const;
+    /// Budget at least `cells` per partition, preserving larger buffers.
+    size_t plannedCells(size_t cells) const;
+    size_t largestBufferBytesBelow(size_t cells, size_t count) const;
+
+    /// Both fields are zero unless probing replaces `UInt8` or `UInt16` partitions with a fixed map.
+    struct FixedMapSize
+    {
+        size_t cells = 0;
+        size_t bytes = 0;
+    };
+    FixedMapSize fixedMapSize() const;
 
     /// Replaces the map of a `key32` or `key64` table with a direct-addressed one if its keys span a small enough range. That
     /// map reads keys relative to the key range. Sets the key type and the key range of the table, and returns whether it did.
@@ -512,6 +550,8 @@ public:
     }
 
 private:
+    friend struct JoinPartitionedBuild::BuildTask;
+
     template <Type TYPE, typename Maps, typename Self>
     static auto & tableOf(Self & self)
     {
@@ -531,7 +571,7 @@ private:
 
     /// Calls `f(form)` with the form that the table has, single or partitioned, if its map was created.
     template <typename F>
-    void visitStoredForm(F && f);
+    void visitStoredForm(F && f) const;
 
     [[noreturn]] static void throwKeysNotRecoverable(Type type);
 
@@ -543,10 +583,6 @@ private:
         Arena & arena,
         absl::FunctionRef<void(size_t, bool)> add_bytes,
         absl::FunctionRef<bool(size_t)> reserve_arena);
-
-    /// Bounds arena growth after `setArenaChunkBytes`. Include alignment padding in `bytes` and in the size of each allocation.
-    /// The bound assumes every allocation since setup fits in 1/32 of the smallest chunk. Larger ones can leave longer unused tails.
-    size_t arenaGrowthBound(const Arena & arena, size_t bytes) const;
 
     template <Type TYPE, typename Maps>
     size_t scanNotJoinedTyped(
@@ -688,11 +724,7 @@ private:
     /// and calls of one stream never overlap. Neither kind of allocation needs contiguity or rollback, so a key and its list can
     /// be in different arenas. The arenas are behind pointers so that `releaseArenas` can move them out and free them alone.
     std::vector<std::unique_ptr<Arena>> arenas;
-    /// After `setArenaChunkBytes`, the arena chunks double from `initial_arena_chunk_bytes` up to `arena_chunk_bytes`, a power
-    /// of two so that the doubling stops at it, as `arenaGrowthBound` assumes. An arena frees its chunks by recursion, and an
-    /// unchecked round can grow it far past the budget, so `arena_chunk_bytes` is at least `min_arena_chunk_bytes`. Until
-    /// then it is zero, and the arenas grow as a default `Arena` does. Only a round that checks a limited spill budget relies
-    /// on `arenaGrowthBound`, and `HashJoin::setSpillBudget` sets the size for such a budget.
+    /// `Arena` frees chunks recursively. The minimum chunk size limits recursion depth in unchecked rounds.
     static constexpr size_t initial_arena_chunk_bytes = 4096;
     static constexpr size_t min_arena_chunk_bytes = 64 * 1024;
     static constexpr size_t max_arena_chunk_bytes = 4 * 1024 * 1024;

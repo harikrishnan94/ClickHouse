@@ -164,7 +164,7 @@ void HashJoinTable::usePartitions(size_t partition_bits, RobinHoodMode robin_hoo
 }
 
 template <typename F>
-void HashJoinTable::visitStoredForm(F && f)
+void HashJoinTable::visitStoredForm(F && f) const
 {
     std::visit(
         [&](auto & maps_)
@@ -253,20 +253,6 @@ void HashJoinTable::setArenaChunkBytes(size_t bytes)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot change the chunk size of a join arena that holds memory");
         arena = std::make_unique<Arena>(initial_arena_chunk_bytes, /*growth_factor_=*/2, arena_chunk_bytes);
     }
-}
-
-size_t HashJoinTable::arenaGrowthBound(const Arena & arena, size_t bytes) const
-{
-    const size_t remaining = arena.remainingSpaceInCurrentMemoryChunk();
-    if (bytes <= remaining)
-        return 0;
-    /// The chunks before the last hold the rest of the bytes. Each is used up to a tail smaller than one allocation, plus its
-    /// padding, so they take at most 1/16 more than the bytes. The last is at most the chunk size, and while the chunks double it
-    /// is at most twice all the chunks before it. Chunks are whole pages.
-    const size_t more = bytes - remaining;
-    const size_t before_last = more + more / 16;
-    const size_t last = std::min(arena_chunk_bytes, std::max(initial_arena_chunk_bytes, 2 * (arena.allocatedBytes() + before_last)));
-    return before_last + last + static_cast<size_t>(getPageSize());
 }
 
 size_t HashJoinTable::arenaBytes() const
@@ -423,6 +409,56 @@ size_t HashJoinTable::bufferSizeInCells() const
     return std::visit([&](const auto & maps_) { return maps_.getBufferSizeInCells(key_type); }, maps);
 }
 
+size_t HashJoinTable::plannedCells(size_t cells) const
+{
+    chassert(isPartitioned());
+    size_t total = 0;
+    visitStoredForm(
+        [&]<typename Form>(const Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form>)
+            {
+                for (size_t p = 0; p < form.numPartitions(); ++p)
+                {
+                    const auto * map = form.partitionOrNull(p);
+                    total += map ? std::max(cells, map->getBufferSizeInCells()) : cells;
+                }
+            }
+        });
+    return total;
+}
+
+size_t HashJoinTable::largestBufferBytesBelow(size_t cells, size_t count) const
+{
+    size_t bytes = 0;
+    visitStoredForm(
+        [&]<typename Form>(const Form & form)
+        {
+            if constexpr (is_join_partitioned_view<Form>)
+                bytes = form.largestBufferBytesBelow(cells, count);
+            else if (count && form.getBufferSizeInCells() < cells)
+                bytes = form.getBufferSizeInBytes();
+        });
+    return bytes;
+}
+
+HashJoinTable::FixedMapSize HashJoinTable::fixedMapSize() const
+{
+    if (!isPartitioned() || (key_type != Type::key8 && key_type != Type::key16))
+        return {};
+
+    return dispatchMaps(
+        [&]<typename Maps>
+        {
+            using ByteMap = JoinMapOf<Type::key8, Maps>;
+            using ShortMap = JoinMapOf<Type::key16, Maps>;
+            const size_t cells = key_type == Type::key8 ? 1uz << 8 : 1uz << 16;
+            const size_t bytes
+                = cells * (key_type == Type::key8 ? sizeof(typename ByteMap::cell_type) : sizeof(typename ShortMap::cell_type));
+            return FixedMapSize{cells, bytes};
+        });
+}
+
 size_t HashJoinTable::cellSize() const
 {
     return std::visit(
@@ -460,6 +496,8 @@ size_t HashJoinTable::roundBuckets() const
 void HashJoinTable::setPartitionCount(size_t partitions)
 {
     chassert(isPartitioned() && keys() == 0 && std::has_single_bit(partitions));
+    if (partitions == num_partitions)
+        return;
     visitStoredForm(
         [&]<typename Form>(Form & form)
         {
@@ -467,29 +505,6 @@ void HashJoinTable::setPartitionCount(size_t partitions)
                 form.setPartitionBits(std::countr_zero(partitions));
         });
     num_partitions = partitions;
-}
-
-size_t HashJoinTable::scatterBytes(size_t rows, size_t block_rows) const
-{
-    if (!isPartitioned() || !rows)
-        return 0;
-    return std::visit(
-        [&](const auto & maps_)
-        {
-            using Maps = std::remove_cvref_t<decltype(maps_)>;
-            return dispatchType(
-                [&]<Type TYPE>() -> size_t
-                {
-                    using Map = JoinMapOf<TYPE, Maps>;
-                    /// The slot of each row and the selectors of the slots.
-                    size_t bytes = rows * (sizeof(UInt32) + sizeof(UInt64));
-                    /// Count the key and both skip masks that `buildAllKeys` holds for an indexed selector.
-                    if constexpr (PreparedKeyGetter<typename KeyGetterForType<TYPE, Map>::Type>)
-                        bytes += block_rows * (sizeof(UInt128) + 2 * sizeof(UInt8));
-                    return bytes;
-                });
-        },
-        maps);
 }
 
 size_t HashJoinTable::grownBucketCells(size_t keys) const

@@ -72,6 +72,7 @@ namespace Setting
     extern const SettingsUInt64 max_joined_block_size_rows;
     extern const SettingsUInt64 max_joined_block_size_bytes;
     extern const SettingsUInt64 max_rows_in_join;
+    extern const SettingsUInt64 parallel_hash_join_threshold;
     extern const SettingsBool parallel_non_joined_rows_processing;
     extern const SettingsUInt64 partial_merge_join_left_table_buffer_bytes;
     extern const SettingsUInt64 partial_merge_join_rows_in_right_blocks;
@@ -244,6 +245,7 @@ TableJoin::TableJoin(
     , enable_robin_hood_hash_under_memory_pressure(settings[Setting::enable_robin_hood_hash_under_memory_pressure])
     , join_runtime_filter_from_fixed_hash_table(settings[Setting::join_runtime_filter_from_fixed_hash_table])
     , enable_packed_string_keys_in_hash_join(settings[Setting::enable_packed_string_keys_in_hash_join])
+    , hash_join_parallel_threshold(settings[Setting::parallel_hash_join_threshold])
     , tmp_volume(tmp_volume_)
     , tmp_data(tmp_data_)
     , analyze_mode(analyze_mode_)
@@ -283,6 +285,7 @@ TableJoin::TableJoin(const JoinSettings & settings, bool join_use_nulls_, Volume
     , enable_robin_hood_hash_under_memory_pressure(settings.enable_robin_hood_hash_under_memory_pressure)
     , join_runtime_filter_from_fixed_hash_table(settings.join_runtime_filter_from_fixed_hash_table)
     , enable_packed_string_keys_in_hash_join(settings.enable_packed_string_keys_in_hash_join)
+    , hash_join_parallel_threshold(settings.parallel_hash_join_threshold)
     , tmp_volume(tmp_volume_)
     , tmp_data(tmp_data_)
     , analyze_mode(settings.join_analyze_mode)

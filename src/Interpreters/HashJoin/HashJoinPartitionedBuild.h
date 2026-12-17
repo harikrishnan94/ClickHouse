@@ -1,0 +1,324 @@
+#pragma once
+
+#include <Interpreters/HashJoin/HashJoinTable.h>
+#include <base/unaligned.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
+
+#include <absl/functional/function_ref.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+
+namespace DB::JoinPartitionedBuild
+{
+
+struct SharedBuild;
+struct BuildTask;
+struct InsertBatches;
+struct PartitionToInsert;
+
+using PartitionMask = UInt64;
+
+/// Scattered string views borrow the input columns until all partitions finish inserting.
+struct InputBlock
+{
+    const UnorderedMapWithMemoryTracking<String, ColumnPtr> & key_columns;
+    const VectorWithMemoryTracking<JoinCommon::JoinMask> & join_masks;
+    const ScatteredBlock::Selector & selector;
+    UInt32 block_no;
+    bool skipped_null_key = false;
+};
+
+/// A worker must finish both passes over these whole blocks before yielding.
+struct InputBatch
+{
+    std::span<InputBlock> blocks;
+    size_t rows{};
+    size_t source_rows{};
+    size_t reserved_output_bytes{};
+};
+
+/// `keys`, `partitions` and `hashes` point into arrays shared by the blocks of this batch.
+template <typename KeyGetter, typename Key>
+struct BlockKeys
+{
+    static constexpr bool prepared = PreparedKeyGetter<KeyGetter> || DB::detail::PacksKeysIntoBlob<KeyGetter>;
+    std::conditional_t<prepared, std::monostate, std::optional<KeyGetter>> getter;
+    Key * keys{};
+    UInt16 * partitions{};
+    size_t * hashes{};
+    const IColumn * asof_column{};
+    bool all_rows{};
+
+    ALWAYS_INLINE Key keyAt(size_t row, Arena & arena)
+    {
+        if constexpr (prepared)
+            return keys[row];
+        else
+        {
+            auto holder = getter->getKeyHolder(row, arena);
+            return keyHolderGetKey(holder);
+        }
+    }
+};
+
+/// A set needs only the block number, and only when it may keep a block for replay.
+enum class Locator
+{
+    Row,
+    Block,
+    None,
+};
+
+template <typename Maps, typename Func>
+decltype(auto) withLocator(bool keep_blocks, Func && f)
+{
+    if constexpr (std::is_same_v<Maps, HashJoin::MapsSet>)
+        return keep_blocks ? f.template operator()<Locator::Block>() : f.template operator()<Locator::None>();
+    else
+        return f.template operator()<Locator::Row>();
+}
+
+/// Records have no padding. An `ASOF` record carries its time column separately from the key.
+template <typename Key, bool asof, Locator locator>
+struct KeyAndRowRef
+{
+    static constexpr bool string_key = std::is_same_v<Key, std::string_view>;
+    static constexpr size_t row_bytes = locator == Locator::Row ? sizeof(RowRef) : locator == Locator::None ? 0 : sizeof(UInt32);
+    static constexpr size_t hash_offset = sizeof(Key) + row_bytes;
+    static constexpr size_t time_offset = hash_offset + (string_key ? sizeof(size_t) : 0);
+    static constexpr size_t bytes = time_offset + (asof ? sizeof(const IColumn *) : 0);
+
+    Key key;
+    RowRef row;
+    size_t hash = 0;
+    const IColumn * asof_column = nullptr;
+
+    ALWAYS_INLINE void write(char * dst) const
+    {
+        unalignedStore<Key>(dst, key);
+        if constexpr (locator == Locator::Row)
+            unalignedStore<RowRef>(dst + sizeof(Key), row);
+        else if constexpr (locator == Locator::Block)
+            unalignedStore<UInt32>(dst + sizeof(Key), row.blockNo());
+
+        if constexpr (string_key)
+            unalignedStore<size_t>(dst + hash_offset, hash);
+        if constexpr (asof)
+            unalignedStore<const IColumn *>(dst + time_offset, asof_column);
+    }
+
+    static ALWAYS_INLINE KeyAndRowRef read(const char * src)
+    {
+        KeyAndRowRef record{.key = unalignedLoad<Key>(src), .row = {}};
+        if constexpr (locator == Locator::Row)
+            record.row = unalignedLoad<RowRef>(src + sizeof(Key));
+        else if constexpr (locator == Locator::Block)
+            record.row = RowRef(unalignedLoad<UInt32>(src + sizeof(Key)), 0);
+
+        if constexpr (string_key)
+            record.hash = unalignedLoad<size_t>(src + hash_offset);
+        if constexpr (asof)
+            record.asof_column = unalignedLoad<const IColumn *>(src + time_offset);
+        return record;
+    }
+};
+
+/// One allocation per nonempty partition in a batch. The records follow the header.
+struct Buffer
+{
+    Buffer * next;
+    UInt32 row_count;
+
+    char * data() noexcept { return reinterpret_cast<char *>(this + 1); }
+};
+
+/// Keys and partition IDs outlive the histogram. Only one block at a time needs hashing scratch space.
+struct Layout
+{
+    size_t record_bytes;
+    size_t saved_hash_bytes;
+    size_t prepared_key_bytes;
+    size_t key_columns;
+    size_t block_bytes;
+    bool needs_skip_map;
+    size_t hash_scratch_bytes = 0;
+    [[nodiscard]] size_t temporaryBytes(size_t source_rows) const;
+    [[nodiscard]] size_t retainedBytes(size_t rows, size_t source_rows) const;
+    [[nodiscard]] size_t maxOutputBytes(size_t rows, size_t partitions) const;
+    [[nodiscard]] size_t bufferBytes(size_t rows) const;
+};
+
+struct Plan
+{
+    Plan(const HashJoinTable & table, size_t workers, size_t block_count, size_t key_columns, bool keep_blocks);
+    void addBlock(UInt32 block_no, size_t rows, size_t source_rows);
+    [[nodiscard]] size_t fixedBytes() const;
+    [[nodiscard]] size_t bytesToReserve(size_t available, size_t cell_bytes);
+
+    Layout layout;
+    size_t partition_count;
+    size_t worker_count;
+    size_t queue_lock_count;
+    size_t block_count;
+    size_t largest_output_bytes = 0;
+    size_t total_output_bytes = 0;
+    size_t largest_retained_bytes = 0;
+    size_t retained_bytes_per_worker = 0;
+    size_t total_retained_bytes = 0;
+    size_t temporary_bytes_per_worker = 0;
+    bool track_referenced_blocks;
+    UInt32 first_block_no = std::numeric_limits<UInt32>::max();
+    UInt32 last_block_no = 0;
+};
+
+/// Owned by the join, so cancellation can wake workers before taking the exclusive build lock.
+struct Wakeup
+{
+    std::atomic<unsigned> waiting_workers{0};
+    std::mutex mutex;
+    std::condition_variable work_or_space_available;
+    void notify();
+};
+
+/// An insert batch never splits a buffer.
+struct InsertBatch
+{
+    size_t partition;
+    Buffer * first;
+    Buffer * past_last;
+    size_t rows;
+};
+
+struct BufferList
+{
+    Buffer * first{};
+    Buffer * last{};
+    size_t rows{};
+
+    [[nodiscard]] bool empty() const noexcept { return first == nullptr; }
+    void append(Buffer * buffer) noexcept;
+    void freeBefore(SharedBuild & build, Buffer * past_last) noexcept;
+};
+
+/// Workers may append to a queue while its writer inserts the previous list.
+struct PartitionQueue
+{
+    BufferList waiting;
+    bool has_writer{};
+};
+
+/// One lock covers at most 64 queues. Each bit names a partition under this lock.
+struct alignas(64) QueueLock
+{
+    std::mutex mutex;
+    PartitionMask ready{};
+    PartitionMask ready_for_full_batch{};
+    unsigned previous_status{};
+};
+
+struct SharedBuild
+{
+    SharedBuild(const Plan & plan, size_t reserved_bytes, const std::atomic<bool> & cancelled_, Wakeup & wakeup_);
+    ~SharedBuild();
+
+    const Layout layout;
+    const size_t partition_count;
+    const size_t queue_lock_count;
+    const size_t worker_count;
+    const size_t preferred_insert_rows;
+    const size_t retained_bytes_per_worker;
+    const size_t output_capacity;
+    VectorWithMemoryTracking<PartitionQueue> queues;
+    VectorWithMemoryTracking<QueueLock> queue_locks;
+    VectorWithMemoryTracking<std::atomic<unsigned>> queue_status;
+
+    VectorWithMemoryTracking<InputBlock> blocks;
+    const UInt32 first_block_no;
+    VectorWithMemoryTracking<UInt8> referenced_blocks;
+    std::atomic<size_t> next_block{0};
+    std::atomic<size_t> unpublished_blocks;
+    std::atomic<size_t> available_output_bytes;
+    std::atomic<bool> stop_requested{false};
+    const std::atomic<bool> & cancelled;
+    Wakeup & wakeup;
+
+    [[nodiscard]] bool stopped() const noexcept { return stop_requested.load() || cancelled.load(); }
+    void stop() noexcept;
+    bool tryReserveOutput(size_t bytes) noexcept;
+    void releaseOutput(size_t bytes) noexcept;
+    [[nodiscard]] size_t freeBuffer(Buffer * buffer) const noexcept;
+    void finishScattering(size_t blocks_scattered);
+    [[nodiscard]] bool hasReadyPartition() const;
+    bool waitForMorePartitions();
+    [[nodiscard]] size_t lockFor(size_t partition) const noexcept { return partition % queue_lock_count; }
+    [[nodiscard]] PartitionMask bitFor(size_t partition) const noexcept { return PartitionMask{1} << (partition / queue_lock_count); }
+    [[nodiscard]] size_t firstPartition(size_t lock_index, PartitionMask mask) const noexcept;
+    void updateReadyBits(size_t partition) noexcept;
+    void publishStatusAndUnlock(size_t lock_index, std::unique_lock<std::mutex> & lock);
+};
+
+struct BuildWorker
+{
+    BuildWorker(SharedBuild & build_, size_t worker_index_);
+    ~BuildWorker();
+
+    SharedBuild & build;
+    size_t worker_index;
+    size_t start_search_at;
+
+    VectorWithMemoryTracking<UInt32> rows_per_partition;
+    VectorWithMemoryTracking<char *> cursors;
+    VectorWithMemoryTracking<Buffer *> destinations;
+    VectorWithMemoryTracking<PartitionMask> completed_partitions;
+
+    using Scatter = void (*)(BuildWorker &, const BuildTask &, InputBatch &);
+
+    /// `insert` borrows the batch and its buffers only for the duration of the call.
+    BuildResult run(const BuildTask & task, Scatter scatter, absl::FunctionRef<bool(const InsertBatch &)> insert);
+    void allocateDestinations(InputBatch & batch);
+    void publishDestinations();
+
+private:
+    InsertBatches batchesToInsert(const BuildTask & task, Scatter scatter);
+    std::optional<InputBatch> claimInputBatch();
+    [[nodiscard]] std::optional<size_t> chooseQueueLock() const;
+    std::optional<PartitionToInsert> takeReadyPartition();
+    void waitForSpaceOrPartition(size_t bytes_needed);
+};
+
+/// A task borrows one clause's table and one worker's arena for the round.
+struct BuildTask
+{
+    BuildTask(HashJoin & join_, HashJoin::BuildRound & round_, size_t worker_);
+
+    HashJoin & join;
+    HashJoin::BuildRound & round;
+    HashJoinTable & table;
+    SharedBuild & build;
+    size_t worker;
+    size_t clause;
+    const Names & key_names;
+    HashJoinTable::InsertSettings settings;
+    size_t arena_slice_limit;
+    size_t arena_reservation = 0;
+
+    void checkTimeLimit() const;
+    void addBytes(size_t bytes, bool buffers);
+    bool reserveArena(size_t bytes);
+    [[nodiscard]] bool exhausted() const;
+
+    template <typename Maps>
+    BuildResult run();
+
+private:
+    template <HashJoin::Type type, typename Maps, Locator locator>
+    BuildResult runTyped();
+};
+
+}

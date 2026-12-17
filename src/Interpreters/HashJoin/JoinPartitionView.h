@@ -98,11 +98,21 @@ template <typename Table>
 class JoinPartitionMap : public Table
 {
 public:
+    using Table::emplaceIfZero;
     using Table::isRobinHood;
     using Table::Table;
 
     [[nodiscard]] const typename Table::cell_type * cells() const { return this->buf; }
     [[nodiscard]] typename Table::cell_type * cells() { return this->buf; }
+
+    /// Claim empty cells only for fixed-size keys under linear probing.
+    /// The caller must keep the map within `maxFill`.
+    ALWAYS_INLINE void claimEmptyCell(typename Table::cell_type * cell, const typename Table::key_type & key, size_t hash_value)
+    {
+        new (cell) typename Table::cell_type(key, *this);
+        cell->setHash(hash_value);
+        ++this->m_size;
+    }
 };
 
 /// How a round sizes the maps of a join table, see `HashJoinTable::setRoundBucketSize`. A map takes it at its first insert of
@@ -338,6 +348,17 @@ public:
         return maps[p]->getBufferSizeInBytes();
     }
 
+    /// Only the owner of partition `p` may call this during a build. Different partitions can be prepared concurrently
+    /// before publication.
+    Map & partitionForInsert(size_t p)
+    {
+        chassert(!published, "An insert after `publishPartitionDescriptors` would leave the descriptors stale");
+        Map * map = active.data()[p];
+        return map ? *map : *preparePartition(p);
+    }
+
+    [[nodiscard]] const JoinGrowthStop & growthStop(size_t p) const { return stops[p]; }
+
     [[nodiscard]] JoinRobinHoodSummary robinHoodSummary() const { return robin_hood_summary; }
 
     [[nodiscard]] ALWAYS_INLINE size_t hash(const key_type & key) const { return hasher(key); }
@@ -501,13 +522,13 @@ public:
     ALWAYS_INLINE size_t offsetOf(const cell_type * cell, size_t p) const
     {
         chassert(published && p < hot.size());
-        return prefix.data()[p] + static_cast<size_t>(cell - hot.data()[p].cells) + 1;
+        return prefix[p] + static_cast<size_t>(cell - hot.data()[p].cells) + 1;
     }
 
     /// The published descriptor of partition `p`.
     [[nodiscard]] const Desc & desc(size_t p) const { return hot.data()[p]; }
     /// The published cells of the partitions before `p`.
-    [[nodiscard]] UInt64 prefixOf(size_t p) const { return prefix.data()[p]; }
+    [[nodiscard]] UInt64 prefixOf(size_t p) const { return prefix[p]; }
 
     /// What the AMAC lookup copies out of the published view, see `AmacFindPolicy`: the descriptors and the prefixes of all
     /// partitions, the shift that gives the partition of a hash, and whether each partition is in the Robin Hood mode, 1 or 0.
@@ -547,23 +568,20 @@ public:
     /// The bytes of the `count` largest partitions that have fewer than `cells` cells.
     [[nodiscard]] size_t largestBufferBytesBelow(size_t cells, size_t count) const
     {
-        /// The cells of a partition are a power of 2, so one pass groups the partitions by it, and the largest groups come first.
+        /// Power-of-two capacities let us count the largest buffers without sorting the partitions.
         std::array<size_t, 64> partitions_of_degree{};
-        std::array<size_t, 64> bytes_of_degree{};
         for (const auto & map : maps)
         {
             const size_t map_cells = map ? map->getBufferSizeInCells() : 0;
             if (!map_cells || map_cells >= cells)
                 continue;
-            const auto degree = std::countr_zero(map_cells);
-            ++partitions_of_degree[degree];
-            bytes_of_degree[degree] = std::max(bytes_of_degree[degree], map->getBufferSizeInBytes());
+            ++partitions_of_degree[std::countr_zero(map_cells)];
         }
         size_t res = 0;
         for (size_t degree = partitions_of_degree.size(); degree-- > 0 && count;)
         {
             const size_t taken = std::min(count, partitions_of_degree[degree]);
-            res += taken * bytes_of_degree[degree];
+            res += taken * (1uz << degree) * sizeof(cell_type);
             count -= taken;
         }
         return res;
@@ -593,13 +611,14 @@ private:
 
     [[nodiscard]] ALWAYS_INLINE size_t partitionOfHash(size_t hash_value) const { return static_cast<UInt32>(hash_value) >> shift; }
 
-    std::unique_ptr<Map> createPartition(size_t p)
+    std::unique_ptr<Map> createPartition(size_t p, size_t cells = 0)
     {
-        auto map = std::make_unique<Map>();
-        auto & grower = map->getGrower();
+        typename Map::grower_type grower;
         grower.setRobinHoodMode(robin_hood_mode, growth_budget);
         grower.growth_stop = &stops[p];
-        return map;
+        if (cells)
+            grower.setBufSize(cells);
+        return std::make_unique<Map>(grower);
     }
 
     /// The mode that `resizeWithMaxFill` leaves a map sized by the round in, see
@@ -615,7 +634,7 @@ private:
     NO_INLINE Map * preparePartition(size_t p)
     {
         if (!maps[p])
-            maps[p] = createPartition(p);
+            maps[p] = createPartition(p, round.cells);
         Map & map = *maps[p];
         round.applyTo(map);
         counted_degree[p] = static_cast<UInt8>(std::countr_zero(map.getBufferSizeInCells()));
