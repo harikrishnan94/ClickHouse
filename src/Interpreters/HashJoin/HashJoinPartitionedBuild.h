@@ -5,8 +5,6 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
-#include <absl/functional/function_ref.h>
-
 #include <atomic>
 #include <condition_variable>
 #include <limits>
@@ -19,7 +17,6 @@ namespace DB::JoinPartitionedBuild
 
 struct SharedBuild;
 struct BuildTask;
-struct InsertBatches;
 struct PartitionToInsert;
 
 using PartitionMask = UInt64;
@@ -34,7 +31,7 @@ struct InputBlock
     bool skipped_null_key = false;
 };
 
-/// A worker must finish both passes over these whole blocks before yielding.
+/// Both scatter passes cover the same whole blocks.
 struct InputBatch
 {
     std::span<InputBlock> blocks;
@@ -277,15 +274,19 @@ struct BuildWorker
     VectorWithMemoryTracking<Buffer *> destinations;
     VectorWithMemoryTracking<PartitionMask> completed_partitions;
 
-    using Scatter = void (*)(BuildWorker &, const BuildTask &, InputBatch &);
+    struct Operations
+    {
+        virtual ~Operations() = default;
+        virtual void scatter(BuildWorker & worker, InputBatch & batch) = 0;
+        /// The worker frees the buffers as soon as `insert` returns.
+        virtual bool insert(const InsertBatch & batch) = 0;
+    };
 
-    /// `insert` borrows the batch and its buffers only for the duration of the call.
-    BuildResult run(const BuildTask & task, Scatter scatter, absl::FunctionRef<bool(const InsertBatch &)> insert);
+    BuildResult run(const BuildTask & task, Operations & operations);
     void allocateDestinations(InputBatch & batch);
     void publishDestinations();
 
 private:
-    InsertBatches batchesToInsert(const BuildTask & task, Scatter scatter);
     std::optional<InputBatch> claimInputBatch();
     [[nodiscard]] std::optional<size_t> chooseQueueLock() const;
     std::optional<PartitionToInsert> takeReadyPartition();

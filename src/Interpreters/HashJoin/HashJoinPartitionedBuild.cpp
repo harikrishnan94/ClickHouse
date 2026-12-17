@@ -7,8 +7,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <coroutine>
-#include <iterator>
 #include <new>
 #include <utility>
 
@@ -21,78 +19,9 @@ namespace DB::JoinPartitionedBuild
 {
 namespace
 {
-constexpr size_t frame_allowance = 4096;
 constexpr size_t scatter_bytes_per_partition = 2 * 4096;
 constexpr size_t preferred_insert_bytes = 64 * 1024;
 }
-
-/// The same query thread resumes and destroys the coroutine.
-struct InsertBatches
-{
-    struct promise_type
-    {
-        const InsertBatch * current{};
-
-        static void * operator new(size_t bytes)
-        {
-            if (bytes > frame_allowance)
-                throw std::bad_alloc();
-            return allocateWithMemoryTracking(bytes, 0);
-        }
-
-        static void operator delete(void * frame, size_t bytes) noexcept { deallocateWithMemoryTracking(frame, bytes); }
-
-        InsertBatches get_return_object() { return InsertBatches(Handle::from_promise(*this)); }
-        std::suspend_always initial_suspend() noexcept { return {}; }
-        std::suspend_always final_suspend() noexcept { return {}; }
-        void return_void() noexcept { }
-        void unhandled_exception() { throw; }
-
-        std::suspend_always yield_value(const InsertBatch & batch) noexcept
-        {
-            current = &batch;
-            return {};
-        }
-    };
-
-private:
-    using Handle = std::coroutine_handle<promise_type>;
-
-    struct Iterator
-    {
-        Handle coroutine;
-
-        Iterator & operator++()
-        {
-            coroutine.resume();
-            return *this;
-        }
-
-        const InsertBatch & operator*() const noexcept { return *coroutine.promise().current; }
-        bool operator==(std::default_sentinel_t) const noexcept { return coroutine.done(); }
-    };
-
-    Handle coroutine;
-
-    explicit InsertBatches(Handle handle)
-        : coroutine(handle)
-    {
-    }
-
-public:
-    InsertBatches(const InsertBatches &) = delete;
-    InsertBatches & operator=(const InsertBatches &) = delete;
-    ~InsertBatches() { coroutine.destroy(); }
-
-    Iterator begin()
-    {
-        Iterator position{coroutine};
-        ++position;
-        return position;
-    }
-
-    [[nodiscard]] std::default_sentinel_t end() const noexcept { return {}; }
-};
 
 /// Only this worker may write the partition until it releases all the buffers or unwinds.
 struct PartitionToInsert
@@ -113,15 +42,7 @@ struct PartitionToInsert
     [[nodiscard]] InsertBatch frontBatch() const noexcept;
 };
 
-BuildResult BuildWorker::run(const BuildTask & task, Scatter scatter, absl::FunctionRef<bool(const InsertBatch &)> insert)
-{
-    for (const auto & batch : batchesToInsert(task, scatter))
-        if (!insert(batch) || (task.settings.check_spill_budget && task.exhausted()))
-            return {.capacity_limit_reached = true};
-    return {};
-}
-
-InsertBatches BuildWorker::batchesToInsert(const BuildTask & task, Scatter scatter)
+BuildResult BuildWorker::run(const BuildTask & task, Operations & operations)
 {
     size_t blocks_scattered = 0;
     for (;;)
@@ -130,7 +51,7 @@ InsertBatches BuildWorker::batchesToInsert(const BuildTask & task, Scatter scatt
         if (!input)
         {
             if (build.stopped())
-                co_return;
+                return {};
             build.finishScattering(blocks_scattered);
         }
 
@@ -138,28 +59,29 @@ InsertBatches BuildWorker::batchesToInsert(const BuildTask & task, Scatter scatt
         while (!input || !build.tryReserveOutput(input->reserved_output_bytes))
         {
             if (build.stopped())
-                co_return;
+                return {};
 
             if (auto partition = takeReadyPartition())
             {
                 while (!partition->buffers.empty() && !build.stopped())
                 {
                     const auto batch = partition->frontBatch();
-                    co_yield batch;
+                    if (!operations.insert(batch) || (task.settings.check_spill_budget && task.exhausted()))
+                        return {.capacity_limit_reached = true};
                     partition->buffers.freeBefore(build, batch.past_last);
                 }
             }
             else if (input)
                 waitForSpaceOrPartition(input->reserved_output_bytes);
             else if (!build.waitForMorePartitions())
-                co_return;
+                return {};
         }
 
         /// Skipped rows and empty partitions need less than the pre-histogram bound.
         SCOPE_EXIT({ build.releaseOutput(input->reserved_output_bytes); });
         if (build.stopped())
-            co_return;
-        scatter(*this, task, *input);
+            return {};
+        operations.scatter(*this, *input);
         blocks_scattered += input->blocks.size();
     }
 }
@@ -349,7 +271,6 @@ std::optional<PartitionToInsert> BuildWorker::takeReadyPartition()
     return std::optional<PartitionToInsert>(std::in_place, build, partition, buffers);
 }
 
-/// On refusal or exception the suspended coroutine still owns the unfinished buffers.
 PartitionToInsert::~PartitionToInsert()
 {
     if (!buffers.empty())
@@ -597,7 +518,7 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
 size_t Plan::fixedBytes() const
 {
     const size_t per_partition = sizeof(UInt32) + sizeof(char *) + sizeof(Buffer *);
-    const size_t per_worker = partition_count * per_partition + queue_lock_count * sizeof(PartitionMask) + frame_allowance;
+    const size_t per_worker = partition_count * per_partition + queue_lock_count * sizeof(PartitionMask);
     const size_t queues = partition_count * sizeof(PartitionQueue) + queue_lock_count * (sizeof(QueueLock) + sizeof(std::atomic<unsigned>));
     const size_t marks = track_referenced_blocks ? (last_block_no - first_block_no + 1) * sizeof(UInt8) : 0;
     const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks + queues + worker_count * per_worker;

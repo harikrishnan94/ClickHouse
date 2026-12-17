@@ -383,7 +383,7 @@ bool insertRows(
 }
 
 template <HashJoin::Type type, typename Maps, Locator locator>
-struct Inserter
+struct BatchOperations final : BuildWorker::Operations
 {
     using Partitioned = JoinPartitionedFormOf<type, Maps>;
     using Map = typename Partitioned::map_type;
@@ -391,11 +391,21 @@ struct Inserter
 
     BuildTask & task;
     Partitioned & view;
-    const size_t prefetch_threshold{};
+    const size_t prefetch_threshold;
     Arena & arena = task.table.arena(task.worker);
     const size_t arena_before = arena.allocatedBytes();
     size_t inserted_keys = 0;
     InsertCounts counts{};
+
+    BatchOperations(BuildTask & task_, Partitioned & view_, size_t prefetch_threshold_)
+        : task(task_), view(view_), prefetch_threshold(prefetch_threshold_)
+    {
+    }
+
+    void scatter(BuildWorker & worker, InputBatch & batch) override
+    {
+        scatterBlocks<type, Maps, locator>(worker, task, batch);
+    }
 
     /// Return the prefix that fits the worker's arena reservation, or zero on refusal.
     size_t reserveRows(const char * data, size_t rows) const
@@ -423,7 +433,7 @@ struct Inserter
         return rows;
     }
 
-    bool operator()(const InsertBatch & batch)
+    bool insert(const InsertBatch & batch) override
     {
         task.checkTimeLimit();
         const size_t partition = batch.partition;
@@ -486,25 +496,25 @@ BuildResult BuildTask::run()
 template <HashJoin::Type type, typename Maps, Locator locator>
 BuildResult BuildTask::runTyped()
 {
-    using Inserter = detail::Inserter<type, Maps, locator>;
-    chassert(Inserter::Record::bytes == build.layout.record_bytes);
+    using Operations = detail::BatchOperations<type, Maps, locator>;
+    chassert(Operations::Record::bytes == build.layout.record_bytes);
     auto & view = *HashJoinTable::tableOf<type, Maps>(table).partitioned;
     BuildWorker build_worker(build, worker);
 
     /// Apply the L2 fraction from `choosePartitionCount` to the worker's share of partitions.
     const size_t partitions_per_worker = (build.partition_count + build.worker_count - 1) / build.worker_count;
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
-    Inserter inserter{*this, view, prefetch_threshold};
+    Operations operations(*this, view, prefetch_threshold);
 
     /// A worker reuses its arena reservation across all batches of this clause.
     SCOPE_EXIT({
-        if (inserter.inserted_keys)
-            table.num_keys.fetch_add(inserter.inserted_keys, std::memory_order_relaxed);
-        addBytes(inserter.arena.allocatedBytes() - inserter.arena_before, /*buffers=*/false);
+        if (operations.inserted_keys)
+            table.num_keys.fetch_add(operations.inserted_keys, std::memory_order_relaxed);
+        addBytes(operations.arena.allocatedBytes() - operations.arena_before, /*buffers=*/false);
     });
 
-    auto result = build_worker.run(*this, detail::scatterBlocks<type, Maps, locator>, inserter);
-    const auto & counts = inserter.counts;
+    auto result = build_worker.run(*this, operations);
+    const auto & counts = operations.counts;
     if constexpr (type == HashJoin::Type::key_packed_string)
     {
         ProfileEvents::increment(ProfileEvents::JoinPackedStringKeysInline, counts.emplaced_keys - counts.hashed_keys);
