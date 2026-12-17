@@ -20,7 +20,6 @@
 #include <base/Decimal.h>
 #include <base/sort.h>
 #include <base/types.h>
-#include <base/unaligned.h>
 #include <Common/CacheLine.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -123,14 +122,6 @@ public:
 
         chassert(!sorted.load(std::memory_order_acquire));
 
-        entries.emplace_back(key, static_cast<UInt32>(row_refs.size()));
-        row_refs.emplace_back(RowRef(block_no, row_num));
-    }
-
-    void insertValue(const char * value, UInt32 block_no, size_t row_num) override
-    {
-        const TKey key = unalignedLoad<TKey>(value);
-        chassert(!sorted.load(std::memory_order_acquire));
         entries.emplace_back(key, static_cast<UInt32>(row_refs.size()));
         row_refs.emplace_back(RowRef(block_no, row_num));
     }

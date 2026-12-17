@@ -43,8 +43,7 @@ struct InsertKeysArgs
     std::atomic<size_t> & num_keys;
     /// For a key getter that builds many keys at once (`PreparedJoinKeys`): the skip bytes of the block.
     const UInt8 * skip = nullptr;
-    /// Whether the round refuses the growth of the maps, see `HashJoinTable::setRoundBucketSize`.
-    bool check_refused = false;
+    const JoinGrowthStop * growth_stop = nullptr;
 
     /// What storing a row reads. The `ASOF` fields are set only for `MapsAsof`.
     UInt32 block_no = 0;
@@ -55,11 +54,11 @@ struct InsertKeysArgs
 };
 
 /// Emplaces the selected rows in order, skipping NULL keys and rows excluded by the ON mask. Each call to `store` must
-/// finish before the next emplace, which may move cells. Returns whether a NULL key was skipped. With `args.check_refused`,
-/// sets `refused` and stops after a row whose new key filled its map above the fill limit.
+/// finish before the next emplace, which may move cells. Returns whether a NULL key was skipped.
+/// Stops after the first row for which the bucket refuses growth.
 /// Inline the loop so the values that `store` captures from `insertKeys` can stay in registers.
 template <typename Maps, bool row_list, typename Map, typename KeyGetter, typename Store>
-ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const InsertKeysArgs & args, bool & refused, Store && store)
+ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const InsertKeysArgs & args, Store && store)
 {
     /// Copy the getter when that is cheap: the loop reloads a getter behind a reference after every out-of-line `RowRefList::insert`.
     std::conditional_t<std::is_trivially_copyable_v<KeyGetter>, KeyGetter, KeyGetter &> key_getter = key_getter_;
@@ -72,8 +71,8 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
     const JoinCommon::JoinMask & join_mask = args.join_mask;
     Arena & pool = args.pool;
     /// A direct-addressed map never grows.
-    constexpr bool may_refuse = requires { map.growthRefused(); };
-    [[maybe_unused]] const bool check_refused = args.check_refused;
+    constexpr bool may_refuse = !is_partitioned_fixed_table<Map>;
+    [[maybe_unused]] const auto * growth_stop = args.growth_stop;
     const auto row_of = [&](size_t i) __attribute__((always_inline)) -> size_t
     {
         if constexpr (row_list)
@@ -86,7 +85,7 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
 
     bool use_prefetch = false;
     if constexpr (can_prefetch)
-        use_prefetch = shouldUseJoinPrefetch(args.enable_prefetch, &map);
+        use_prefetch = Map::NUM_BUCKETS > 1 ? args.enable_prefetch : shouldUseJoinPrefetch(args.enable_prefetch, &map);
 
     bool skipped_null_key = false;
 
@@ -157,15 +156,9 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
         const bool inserted = emplace_result.isInserted();
         store(ind, emplace_result);
 
-        /// Only a new key can fill its map.
         if constexpr (may_refuse)
-        {
-            if (inserted && check_refused && map.growthRefused()) [[unlikely]]
-            {
-                refused = true;
+            if (inserted && growth_stop && growth_stop->growth_refused) [[unlikely]]
                 break;
-            }
-        }
     }
     return skipped_null_key;
 }
@@ -196,12 +189,10 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
     size_t new_keys = 0;
     SCOPE_EXIT({ args.num_keys.fetch_add(new_keys, std::memory_order_relaxed); });
 
-    bool refused = false;
     const bool skipped_null_key = emplaceWithPrefetch<Maps, row_list>(
         map,
         key_getter,
         args,
-        refused,
         [&]([[maybe_unused]] size_t ind, auto & emplace_result) __attribute__((always_inline))
         {
             new_keys += emplace_result.isInserted();
@@ -251,7 +242,7 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
     /// one of those.
     if constexpr (!SetJoinMaps<Maps>)
         result.is_inserted |= skipped_null_key;
-    result.capacity_limit_reached = refused;
+    result.capacity_limit_reached = args.growth_stop && args.growth_stop->growth_refused;
     return result;
 }
 
@@ -281,8 +272,9 @@ BuildResult HashJoinTable::insertTyped(
     absl::FunctionRef<void(size_t, bool)> add_bytes,
     absl::FunctionRef<bool(size_t)> reserve_arena)
 {
-    /// Both forms have the same cells, so they share the key getter.
-    using KeyGetter = typename KeyGetterForType<TYPE, JoinMapOf<TYPE, Maps>>::Type;
+    using Map = JoinMapOf<TYPE, Maps>;
+    using KeyGetter = typename KeyGetterForType<TYPE, Map>::Type;
+    Map & map = typedMap<TYPE, Maps>(*this);
     constexpr bool is_asof_join = std::is_same_v<Maps, HashJoin::MapsAsof>;
 
     KeyGetter key_getter = createJoinKeyGetter<KeyGetter, is_asof_join>(rows.key_columns, key_sizes);
@@ -294,7 +286,6 @@ BuildResult HashJoinTable::insertTyped(
         .pool = arena,
         .enable_prefetch = settings.enable_software_prefetch,
         .num_keys = num_keys,
-        .check_refused = round_refuses_growth,
         .block_no = rows.stored_block_no,
         .any_take_last_row = settings.any_take_last_row,
     };
@@ -315,77 +306,81 @@ BuildResult HashJoinTable::insertTyped(
     if constexpr (!SetJoinMaps<Maps>)
         result.is_inserted = !std::is_same_v<Maps, HashJoin::MapsOne>;
 
-    visitFormOf<TYPE, Maps>(
-        *this,
-        [&]<typename Form>(Form & map)
+    const size_t bytes_before = map.getBufferSizeInBytes();
+    /// `StorageJoin` keeps the rows inserted before an exception.
+    SCOPE_EXIT({ add_bytes(map.getBufferSizeInBytes() - bytes_before, /*buffers=*/true); });
+    if constexpr (!is_partitioned_fixed_table<Map>)
+    {
+        /// In a serial round one writer visits every bucket. Any of them can stop the insert.
+        auto & state = bucket_states.front();
+        if (rows.selector.size() && !state.prepared)
         {
-            const size_t bytes_before = map.getBufferSizeInBytes();
-            /// Also when an insert throws: the rows before it stay in the map, and `StorageJoin` keeps serving them.
-            SCOPE_EXIT({ add_bytes(map.getBufferSizeInBytes() - bytes_before, /*buffers=*/true); });
-            /// The single map takes the size of the round here, a partition at its first emplace of the round.
-            if constexpr (is_join_single_view<Form>)
-                if (rows.selector.size())
-                    map.prepareRound();
+            for (auto & bucket : map.impls)
+                sizeBucket(bucket, state.stop);
+            state.prepared = true;
+        }
+        if (state.stop.growth_disabled)
+            args.growth_stop = &state.stop;
+    }
 
-            const ScatteredBlock::Selector & selector = rows.selector;
-            auto insert_part = [&](size_t begin, size_t end)
-            {
-                if (selector.isContinuousRange())
-                {
-                    args.rows = {.first = selector.getRange().first + begin, .size = end - begin};
-                    return JoinBuild::insertKeys<Maps, /*row_list=*/false>(map, key_getter, args);
-                }
-                args.rows = {.rows = selector.getIndexes().getData().data() + begin, .size = end - begin};
-                return JoinBuild::insertKeys<Maps, /*row_list=*/true>(map, key_getter, args);
-            };
+    const ScatteredBlock::Selector & selector = rows.selector;
+    auto insert_part = [&](size_t begin, size_t end)
+    {
+        if (selector.isContinuousRange())
+        {
+            args.rows = {.first = selector.getRange().first + begin, .size = end - begin};
+            return JoinBuild::insertKeys<Maps, /*row_list=*/false>(map, key_getter, args);
+        }
+        args.rows = {.rows = selector.getIndexes().getData().data() + begin, .size = end - begin};
+        return JoinBuild::insertKeys<Maps, /*row_list=*/true>(map, key_getter, args);
+    };
 
-            const size_t num_rows = selector.size();
-            size_t begin = 0;
-            size_t next_rows = num_rows;
-            while (begin < num_rows)
+    const size_t num_rows = selector.size();
+    size_t begin = 0;
+    size_t next_rows = num_rows;
+    while (begin < num_rows)
+    {
+        size_t part_rows = std::min(next_rows, num_rows - begin);
+        constexpr bool copies_keys = copiesKeysToArena(TYPE);
+        if constexpr (copies_keys || std::is_same_v<Maps, HashJoin::MapsAll>)
+        {
+            if (settings.check_spill_budget)
             {
-                size_t part_rows = std::min(next_rows, num_rows - begin);
-                constexpr bool copies_keys = copiesKeysToArena(TYPE);
-                if constexpr (copies_keys || std::is_same_v<Maps, HashJoin::MapsAll>)
+                const bool filtered = rows.null_map || rows.join_mask.getKind() != JoinCommon::JoinMask::Kind::AllTrue;
+                const auto key_size = [&](size_t i) -> std::optional<size_t>
                 {
-                    if (settings.check_spill_budget)
+                    const size_t row = selector[begin + i];
+                    if ((rows.null_map && (*rows.null_map)[row]) || rows.join_mask.isRowFiltered(row))
+                        return {};
+                    if constexpr (copies_keys)
                     {
-                        const bool filtered = rows.null_map || rows.join_mask.getKind() != JoinCommon::JoinMask::Kind::AllTrue;
-                        const auto key_size = [&](size_t i) -> std::optional<size_t>
-                        {
-                            const size_t row = selector[begin + i];
-                            if ((rows.null_map && (*rows.null_map)[row]) || rows.join_mask.isRowFiltered(row))
-                                return {};
-                            if constexpr (copies_keys)
-                            {
-                                auto holder = key_getter.getKeyHolder(row, arena);
-                                return keyHolderGetKey(holder).size();
-                            }
-                            return 0;
-                        };
-                        part_rows = reserveJoinArenaRows<Maps, copies_keys>(
-                            arena, arena_bytes_before, part_rows, std::numeric_limits<size_t>::max(), filtered, key_size, reserve_arena);
-                        if (!part_rows)
-                        {
-                            result.capacity_limit_reached = true;
-                            return;
-                        }
-                        /// Bound rescans of the remaining string lengths when only a short prefix fits.
-                        next_rows = 2 * part_rows;
+                        auto holder = key_getter.getKeyHolder(row, arena);
+                        return keyHolderGetKey(holder).size();
                     }
-                }
-                const BuildResult part_result = insert_part(begin, begin + part_rows);
-                begin += part_rows;
-
-                result.is_inserted |= part_result.is_inserted;
-                result.all_values_unique &= part_result.all_values_unique;
-                if (part_result.capacity_limit_reached)
+                    return 0;
+                };
+                part_rows = reserveJoinArenaRows<Maps, copies_keys>(
+                    arena, arena_bytes_before, part_rows, std::numeric_limits<size_t>::max(), filtered, key_size, reserve_arena);
+                if (!part_rows)
                 {
                     result.capacity_limit_reached = true;
-                    return;
+                    break;
                 }
+                /// Bound rescans of the remaining string lengths when only a short prefix fits.
+                next_rows = 2 * part_rows;
             }
-        });
+        }
+        const BuildResult part_result = insert_part(begin, begin + part_rows);
+        begin += part_rows;
+
+        result.is_inserted |= part_result.is_inserted;
+        result.all_values_unique &= part_result.all_values_unique;
+        if (part_result.capacity_limit_reached)
+        {
+            result.capacity_limit_reached = true;
+            break;
+        }
+    }
 
     /// `emplaceWithPrefetch` takes a key getter that is not trivially copyable by reference, so these counts cover all parts.
     if constexpr (requires { key_getter.hashed_keys; })

@@ -41,24 +41,30 @@ struct RingCase
     bool take_last = false;
 };
 
-/// Compare the ring with row-by-row insertion into a second partition of the same view.
 template <HashJoin::Type TYPE, typename Maps>
 void checkRingMatchesSequential(
-    const VectorWithMemoryTracking<typename JoinPartitionedFormOf<TYPE, Maps>::key_type> & keys, const RingCase & test)
+    const VectorWithMemoryTracking<typename JoinMapOf<TYPE, Maps>::key_type> & keys, const RingCase & test)
 {
     static_assert(std::is_same_v<Maps, HashJoin::MapsOne> || std::is_same_v<Maps, HashJoin::MapsAll>);
-    using View = JoinPartitionedFormOf<TYPE, Maps>;
-    using Map = typename View::map_type;
+    using Map = typename JoinMapOf<TYPE, Maps>::Impl;
     using Key = typename Map::key_type;
     using Mapped = typename Map::mapped_type;
     using StoreLog = MapWithMemoryTracking<Key, KeyStores>;
 
     Arena ring_pool;
     Arena sequential_pool;
-    View view(/*partition_bits=*/1, test.robin_hood_mode, /*growth_budget_=*/nullptr);
-    view.setRoundSize({.cells = test.cells, .max_fill_percent = round_max_fill_percent}, test.may_grow);
-    Map & ring_map = view.partitionForInsert(0);
-    Map & sequential_map = view.partitionForInsert(1);
+    JoinGrowthStop ring_stop{.growth_disabled = !test.may_grow};
+    JoinGrowthStop sequential_stop{.growth_disabled = !test.may_grow};
+    Map ring_map;
+    Map sequential_map;
+    const auto prepare = [&](Map & map, JoinGrowthStop & stop)
+    {
+        map.getGrower().setRobinHoodMode(test.robin_hood_mode, nullptr);
+        map.resizeWithMaxFill(test.cells, round_max_fill_percent, /*robin_hood=*/false);
+        map.getGrower().growth_stop = &stop;
+    };
+    prepare(ring_map, ring_stop);
+    prepare(sequential_map, sequential_stop);
 
     StoreLog ring_log;
     StoreLog sequential_log;
@@ -90,8 +96,6 @@ void checkRingMatchesSequential(
         store(i, it, inserted);
         return !(inserted && stop.growth_refused);
     };
-    const JoinGrowthStop & ring_stop = view.growthStop(0);
-    const JoinGrowthStop & sequential_stop = view.growthStop(1);
 
     /// The index of the insert that stopped growth, or `keys.size` if all rows fit.
     size_t ring_end = keys.size();
@@ -212,20 +216,20 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
     {
         SCOPED_TRACE(prefill);
         /// After 30000 rows the map has its last size.
-        checkRingMatchesSequential<HashJoin::Type::key64, HashJoin::MapsOne>(
+        checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(
             keys, {.prefill = prefill, .reaches_growth_test = prefill < 30000});
     }
-    checkRingMatchesSequential<HashJoin::Type::key64, HashJoin::MapsOne>(keys, {.take_last = true});
+    checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(keys, {.take_last = true});
     {
         SCOPED_TRACE("refused growth");
-        checkRingMatchesSequential<HashJoin::Type::key64, HashJoin::MapsOne>(keys, {.cells = 16384, .may_grow = false});
+        checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(keys, {.cells = 16384, .may_grow = false});
     }
     {
         /// At 75% of 16384 cells, the next distinct key stays in the map but stops the round.
         SCOPED_TRACE("distinct keys, refused growth");
         VectorWithMemoryTracking<UInt64> distinct_keys(100000);
         iota(distinct_keys.data(), distinct_keys.size(), UInt64{1});
-        checkRingMatchesSequential<HashJoin::Type::key64, HashJoin::MapsOne>(
+        checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(
             distinct_keys, {.cells = 16384, .may_grow = false, .refused_row = 12288});
     }
     {
@@ -234,7 +238,7 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
         VectorWithMemoryTracking<UInt64> many_keys(200000);
         for (size_t i = 0; i < many_keys.size(); ++i)
             many_keys[i] = 1 + intHash64(i) % 60000;
-        checkRingMatchesSequential<HashJoin::Type::key64, HashJoin::MapsOne>(
+        checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(
             many_keys, {.robin_hood_mode = RobinHoodMode::Always, .hands_off_mid_slice = true});
     }
 
@@ -242,5 +246,5 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
     VectorWithMemoryTracking<UInt256> wide_keys(100000);
     for (size_t i = 0; i < wide_keys.size(); ++i)
         wide_keys[i] = i % 1009 == 0 ? UInt256{} : UInt256{1 + intHash64(i) % 30000, UInt64{i % 3}, UInt64{0}, UInt64{7}};
-    checkRingMatchesSequential<HashJoin::Type::keys256, HashJoin::MapsAll>(wide_keys, {.cells = 4096});
+    checkRingMatchesSequential<HashJoin::Type::two_level_keys256, HashJoin::MapsAll>(wide_keys, {.cells = 4096});
 }

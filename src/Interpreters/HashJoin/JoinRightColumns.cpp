@@ -419,8 +419,7 @@ size_t runProbe(
     do
     {
         startBatch(data, done, std::min(max_batch_rows, rows - done));
-        /// Header construction needs the empty result columns before the build has published its partitions.
-        for (size_t k = 0; rows && k < tables.size(); ++k)
+        for (size_t k = 0; k < tables.size(); ++k)
         {
             /// The first disjunct may stop at the row limit. The later ones look up only the rows it reached.
             const size_t visited = findKeysOfDisjunct(data, k);

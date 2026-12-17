@@ -46,10 +46,6 @@ VectorWithMemoryTracking<size_t> countRowsPerPiece(std::span<const std::span<con
 /// Above this fanout, the 4 histogram lanes take more cache than breaking the dependency chain is worth.
 constexpr size_t HIST_INTERLEAVE_MAX_FANOUT = 2048;
 
-/// The counters of the lanes that `histogramPidChunk` takes for `fanout` pieces: 4 per piece up to
-/// `HIST_INTERLEAVE_MAX_FANOUT`, and none above.
-constexpr size_t histogramLaneCount(size_t fanout) { return fanout <= HIST_INTERLEAVE_MAX_FANOUT ? 4 * fanout : 0; }
-
 /// Rows of one scatter batch for `fanout` pieces: at least 256 Ki, and enough 8-byte rows to fill 64 cache lines per piece.
 size_t scatterBatchRowsTarget(size_t fanout);
 
@@ -77,9 +73,6 @@ struct ScatterScratch
     }
 
     void init(size_t fanout, StoreMode mode_);
-
-    /// The most that `init` allocates for `fanout` pieces, in any mode that `chooseStoreMode` may choose for them.
-    static size_t maxBytes(size_t fanout);
 
     /// In `StoreMode::Combined`, seed each piece at most once per `init` or `drain`, or its staged rows are lost.
     void seed(size_t piece, char * cursor);

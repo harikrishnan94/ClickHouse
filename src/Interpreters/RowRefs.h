@@ -647,8 +647,6 @@ struct SortedLookupVectorBase
 
     // This will be synchronized by the rwlock mutex in Join.h
     virtual void insert(const IColumn &, UInt32 block_no, size_t) = 0;
-    /// Inserts a value given as its bytes in the layout of the `ASOF` column, as a piece of the partitioned build holds it.
-    virtual void insertValue(const char * value, UInt32 block_no, size_t row_num) = 0;
 
     // This needs to be synchronized internally. Returns nullptr when there is no match.
     virtual const RowRef * findAsof(const IColumn &, size_t) = 0;

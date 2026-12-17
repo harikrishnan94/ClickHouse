@@ -1174,7 +1174,7 @@ static bool shouldPackStringJoinKeys(const JoinAlgorithmParams & params, Float64
         return !params.sender_estimated_small_right_side;
 
     /// A cell holds the key, its saved hash and the row reference. The map is never full, so the real table is larger.
-    constexpr size_t exact_key_cell_bytes = sizeof(HashJoin::JoinPartitionHashMapWithSavedHash<std::string_view, RowRefList>::cell_type);
+    constexpr size_t exact_key_cell_bytes = sizeof(HashJoin::JoinHashMapWithSavedHash<std::string_view, RowRefList>::cell_type);
     const bool key_length_known = right_key_avg_bytes > 0;
     const Float64 avg_key_length = std::max<Float64>(right_key_avg_bytes - sizeof(ColumnString::Offset), 0);
     const Float64 exact_table_bytes = static_cast<Float64>(*rows) * (exact_key_cell_bytes + avg_key_length);

@@ -1,3 +1,4 @@
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <limits>
@@ -8,7 +9,6 @@
 #include <Columns/ColumnIndex.h>
 #include <Core/Block.h>
 
-#include <base/getCPUDataCacheSize.h>
 #include <base/getL2CacheSize.h>
 #include <base/sanitizer_defs.h>
 #include <base/scope_guard.h>
@@ -149,41 +149,20 @@ constexpr double round_target_fill = 0.53;
 /// The same for a bucket in the Robin Hood mode, whose limit is 0.9.
 constexpr double robin_hood_round_target_fill = 0.8;
 constexpr size_t row_ref_list_node_bytes = sizeof(RowRefList::Batch);
-/// Reserve one `UInt16` value for skipped rows while keeping the partition count a power of two.
-constexpr size_t max_join_partitions = 1uz << 15;
-
-size_t l1dCacheBytes()
-{
-    static const size_t bytes = []
-    {
-        const size_t size = getCPUDataCacheSize(1);
-        return size ? size : 32uz << 10;
-    }();
-    return bytes;
-}
-
-size_t l2CacheBytes()
-{
-    static const size_t bytes = []
-    {
-        const size_t size = getCPUDataCacheSize(2);
-        return size ? size : 1uz << 20;
-    }();
-    return bytes;
-}
 
 /// Allow four standard deviations above the mean number of keys per bucket.
-double planBucketKeys(size_t keys, size_t buckets)
+double planBucketKeys(const HashJoinTable & table, size_t keys)
 {
+    const size_t buckets = table.roundBuckets();
     const double keys_per_bucket = static_cast<double>(keys) / static_cast<double>(buckets);
     return std::max(
         keys_per_bucket + (buckets > 1 ? 4 * std::sqrt(keys_per_bucket) : 0), static_cast<double>(HashJoinTable::min_round_keys));
 }
 
 /// Return the cells per bucket and whether to use Robin Hood hashing.
-std::pair<size_t, bool> planBucketCells(const HashJoinTable & table, size_t keys, size_t buckets)
+std::pair<size_t, bool> planBucketCells(const HashJoinTable & table, size_t keys)
 {
-    const double bucket_keys = planBucketKeys(keys, buckets);
+    const double bucket_keys = planBucketKeys(table, keys);
     const size_t cells = std::bit_ceil(static_cast<size_t>(std::ceil(bucket_keys / round_target_fill)));
     /// Like `HashTableGrowerWithPrecalculationAndRobinHood::set`, by the size in the plain mode, so the Robin Hood size can be
     /// below `robin_hood_min_buffer_size`.
@@ -193,11 +172,11 @@ std::pair<size_t, bool> planBucketCells(const HashJoinTable & table, size_t keys
 }
 
 /// Estimate the final size of an unsized bucket. Use the planned size if it switches to Robin Hood hashing.
-size_t planGrownBucketCells(const HashJoinTable & table, size_t keys, size_t buckets)
+size_t planGrownBucketCells(const HashJoinTable & table, size_t keys)
 {
-    if (const size_t cells = table.grownBucketCells(static_cast<size_t>(std::ceil(planBucketKeys(keys, buckets)))))
+    if (const size_t cells = table.grownBucketCells(static_cast<size_t>(std::ceil(planBucketKeys(table, keys)))))
         return cells;
-    return planBucketCells(table, keys, buckets).first;
+    return planBucketCells(table, keys).first;
 }
 
 /// An early round runs only if more than 1 waiting row in `new_key_rate_check_rows_per_new_key + 1` repeats a key, see
@@ -374,7 +353,7 @@ static HashJoin::Type mergeJoinMethods(HashJoin::Type lhs, HashJoin::Type rhs)
 {
     using Type = HashJoin::Type;
 
-    /// Rank of a packed fixed-key map; 0 = not one.
+    /// Return zero for other key types. The table chooses its layout after the merge.
     auto packed_rank = [](Type type) -> int
     {
         switch (type)
@@ -548,9 +527,7 @@ struct HashJoin::DelayedBuild
     std::atomic<size_t> estimated_min_next_round_bytes = 0;
     /// The cell-indexed used flags that the rounds acquired into `RightTableData::flag_bytes`.
     std::atomic<size_t> cell_flag_bytes = 0;
-    /// The first nonempty round fixes the count. Only an admitted round records it in `HashJoinBuildPartitions`.
     bool partitions_counted = false;
-    bool partitions_fixed = false;
     /// The bytes of the keys of the waiting rows of maps whose arenas copy each new key, see `copiesKeysToArena`, once for each
     /// clause table.
     std::atomic<size_t> waiting_key_bytes = 0;
@@ -1608,7 +1585,7 @@ HashJoin::AddBlockResult HashJoin::tryAddBlockToJoin(const Block & source_block,
     Block block_to_save = filterColumnsPresentInSampleBlock(block, savedBlockSample());
     /// A parallel build stores copies of narrow rows, made here on a build stream (`shrinkToFit` copies every column).
     /// The producer then reuses its memory instead of faulting in fresh memory for every block.
-    const bool shrunk = (build_layout.num_slots > 1 && !useZeroCopyApproach(block)) || shrink_blocks.load(std::memory_order_relaxed);
+    const bool shrunk = (supportParallelJoin() && !useZeroCopyApproach(block)) || shrink_blocks.load(std::memory_order_relaxed);
     if (shrunk)
         block_to_save = block_to_save.shrinkToFit();
 
@@ -2370,8 +2347,8 @@ HashJoin::~HashJoin()
         if (build_phase_finished)
         {
             /// A parallel build of a fixed-key map leaves no entry: the size of such a map does not depend on its rows.
-            if (stats_collecting_params.build.isCollectionAndUseEnabled()
-                && !(build_layout.two_level && (keyType() == Type::key8 || keyType() == Type::key16)))
+            if (stats_collecting_params.build.isCollectionAndUseEnabled() && keyType() != Type::two_level_key8
+                && keyType() != Type::two_level_key16)
             {
                 if (const auto ht_size = getTotalRowCount())
                     getHashTablesStatistics<HashJoinEntry>().update(
@@ -2444,18 +2421,18 @@ HashJoin::RightTableData::~RightTableData()
         spliceBuildStreamLists();
         auto & stored = build_streams.front();
         const size_t num_blocks = stored.columns.size();
-        size_t num_asof_partitions = 0;
+        size_t num_asof_buckets = 0;
         size_t num_asof_keys = 0;
         for (const auto & table : tables)
         {
             const auto work = table->parallelClearWork();
-            num_asof_partitions += work.partitions;
+            num_asof_buckets += work.buckets;
             num_asof_keys += work.keys;
         }
         /// Every stored block has the columns of `sample_block`, though a row store keeps several of them in one buffer.
         const size_t num_objects = num_blocks * sample_block.columns() + stored.nullmaps.size() + num_asof_keys;
         /// The planner gives one build stream to a join with the serial layout or with one thread, so its table is freed serially.
-        const size_t num_threads = std::min(build_streams.size(), num_blocks + num_asof_partitions);
+        const size_t num_threads = std::min(build_streams.size(), num_blocks + num_asof_buckets);
         if (num_threads <= 1 || num_objects < PARALLEL_DESTROY_THRESHOLD_OBJECTS)
             return;
 
@@ -2516,9 +2493,8 @@ void HashJoin::RightTableData::spliceBuildStreamLists()
 ///   - map offsetInternal saved in used_flags for single disjuncts
 ///   - flags in BlockWithFlags for multiple disjuncts
 ///
-/// Streams `bucket_idx` of `num_buckets` scan in parallel. Each takes its slice of the partitions, or of the cells when there
-/// are fewer partitions than streams, see `HashJoinTable::scanNotJoined`. Only stream 0 scans the single form. With a flag per
-/// row, a stream takes the right blocks whose `block_no % num_buckets` is `bucket_idx`.
+/// For parallel iteration over two-level hash maps, bucket_idx and num_buckets
+/// can be specified to process only buckets where (bucket % num_buckets == bucket_idx)
 class NotJoinedHash final : public NotJoinedBlocks::RightColumnsFiller
 {
 public:
@@ -3102,8 +3078,7 @@ void HashJoin::tryRerangeRightTableData()
 bool HashJoin::canConvertToFixedHashMap() const
 {
     return !conversion_to_fixed_hash_map_attempted && data && data->rows_to_join && table_join->enableJoinFixedHashTableConversion()
-        && (keyType() == Type::key32 || keyType() == Type::key64) && table_join->oneDisjunct() && strictness != JoinStrictness::Asof
-        && !data->tables.front()->isPartitioned();
+        && (keyType() == Type::key32 || keyType() == Type::key64) && table_join->oneDisjunct() && strictness != JoinStrictness::Asof;
 }
 
 void HashJoin::reinitUsedFlags()
@@ -3304,7 +3279,6 @@ void HashJoin::refreshEstimate()
 
     /// The keys of all the rounds, in the tables and waiting. A row dropped before it was stored brings no key that the tables lack.
     const size_t keys = std::min(static_cast<size_t>(std::llround(distinct_keys)), sketched_rows);
-    /// `roundBuckets` reads this estimate until the first round fixes the partition count.
     state.estimated_keys.store(keys, std::memory_order_relaxed);
     if (data->tables.front()->holds<MapsAll>())
         state.repeated_key_share.store(JoinKeySketch::repeatedKeyShare(sketches), std::memory_order_relaxed);
@@ -3316,17 +3290,16 @@ void HashJoin::refreshEstimate()
     if (!table_join->oneDisjunct())
     {
         const HashJoinTable & first_table = *data->tables.front();
-        const size_t buckets = roundBuckets();
         const size_t first_table_keys = JoinSpillBudget::add(first_table.keys(), waiting_rows);
-        const size_t first_bucket_cells = buckets ? planGrownBucketCells(first_table, first_table_keys, buckets) : 0;
+        const size_t first_bucket_cells = first_table.roundBuckets() ? planGrownBucketCells(first_table, first_table_keys) : 0;
         estimated_bytes = planRound(first_table_keys, /*bucket_cells_limit=*/0, /*min_bucket_cells=*/first_bucket_cells).bytes();
         for (size_t i = 1; i < data->tables.size(); ++i)
         {
             const HashJoinTable & clause_table = *data->tables[i];
-            if (buckets)
+            if (const size_t buckets = clause_table.roundBuckets())
             {
                 const size_t table_keys = JoinSpillBudget::add(clause_table.keys(), waiting_rows);
-                const size_t cells = JoinSpillBudget::mul(planGrownBucketCells(clause_table, table_keys, buckets), buckets);
+                const size_t cells = JoinSpillBudget::mul(planGrownBucketCells(clause_table, table_keys), buckets);
                 const size_t current_cells = clause_table.bufferSizeInCells();
                 if (cells > current_cells)
                     estimated_bytes
@@ -3360,21 +3333,6 @@ size_t HashJoin::findNewKeyRows(
     disjunct.skip = skip;
     const size_t end = join_mask.getSize();
     chassert(key_columns.empty() || key_columns.front()->size() == end);
-    /// Before the end of the first round, or after a publish that threw, the partitions of the table are not published, see
-    /// `closeRound`, so no lookup can run. Every row then counts as new: that stores only rows that the filter would drop.
-    const HashJoinTable & table = *data->tables.front();
-    if (!table.keys() || !table.lookupsReady())
-    {
-        size_t new_keys = 0;
-        for (size_t row = 0; row < end; ++row)
-        {
-            const bool new_key = !(skip && skip[row]);
-            new_keys += new_key;
-            if (new_key_rows)
-                (*new_key_rows)[row] = new_key;
-        }
-        return new_keys;
-    }
     const auto mode = JoinProbe::FindKeysMode::Words;
     const JoinProbe::FindKeysFn find_keys = getMapsKind() == JoinMapsKind::Set
         ? JoinProbe::selectFindKeys<MapsSet, JoinProbe::PrefetchingLookup>(keyType(), mode, /*fast_path=*/!skip)
@@ -3388,7 +3346,7 @@ size_t HashJoin::findNewKeyRows(
         const size_t size = std::min(batch_rows, end - batch_first);
         find_keys(
             JoinProbe::FindKeysArgs{
-                .table = table,
+                .table = *data->tables.front(),
                 .disjunct = disjunct,
                 .rows = {.first = batch_first, .rows = nullptr, .size = size},
                 .enable_prefetch = enableSoftwarePrefetch(),
@@ -3503,49 +3461,6 @@ bool HashJoin::dropRowsOfKnownKeys(Block & block, const Columns & key_columns, s
     return true;
 }
 
-size_t HashJoin::choosePartitionCount(bool early) const
-{
-    const auto & state = *delayed;
-    const HashJoinTable & table = *data->tables.front();
-    const size_t waiting_rows = state.waiting_rows.load(std::memory_order_relaxed);
-    /// A join with `OR` has no sketch: each waiting row may bring a key.
-    const size_t keys = table_join->oneDisjunct() ? state.estimated_keys.load(std::memory_order_relaxed) : waiting_rows;
-    const size_t max_partitions = std::min(std::bit_floor(l1dCacheBytes() / 64), max_join_partitions);
-    const size_t l2_share = l2CacheBytes() * 4 / 5;
-    size_t partitions = 1;
-    while (partitions < max_partitions && JoinSpillBudget::mul(planBucketCells(table, keys, partitions).first, table.cellSize()) > l2_share)
-        partitions *= 2;
-    const size_t streams = std::bit_ceil(std::max<size_t>(build_layout.num_build_streams, 1));
-    if (partitions > 1)
-        partitions = std::max(partitions, streams);
-    else if (waiting_rows >= table_join->parallelHashJoinThreshold())
-        partitions = std::bit_ceil(std::clamp<size_t>(keys, 1, streams));
-    if (early)
-        partitions = std::max({partitions, 256uz, 2 * streams});
-    return std::max<size_t>(std::min(partitions, max_partitions), 2);
-}
-
-void HashJoin::fixPartitionCount(bool early)
-{
-    const HashJoinTable & table = *data->tables.front();
-    if (table.isPartitioned())
-    {
-        const size_t partitions = choosePartitionCount(early);
-        for (auto & clause_table : data->tables)
-            clause_table->setPartitionCount(partitions);
-    }
-    delayed->partitions_fixed = true;
-}
-
-size_t HashJoin::roundBuckets() const
-{
-    const HashJoinTable & table = *data->tables.front();
-    if (!table.isPartitioned() || delayed->partitions_fixed)
-        return table.roundBuckets();
-    /// Leave room for an early round that can free duplicate blocks if the next store is refused.
-    return choosePartitionCount(/*early=*/!data->budget->isUnlimited() && canRunRepeatedRounds());
-}
-
 size_t HashJoin::RoundPlan::bytes() const
 {
     return JoinSpillBudget::add(JoinSpillBudget::add(reserved_bytes, transient_bytes), arena_bytes);
@@ -3557,7 +3472,7 @@ std::optional<HashJoin::RoundPlan> HashJoin::planWithSmallerBuckets(size_t keys,
     const size_t cells = plan.bucket_cells / 2;
     if (!cells)
         return {};
-    const size_t buckets = roundBuckets();
+    const size_t buckets = table.roundBuckets();
     const double keys_per_bucket = static_cast<double>(keys) / static_cast<double>(buckets);
     auto max_keys_per_bucket = [&](bool robin_hood)
     { return static_cast<double>(cells) * static_cast<double>(table.roundMaxFillPercent(cells, robin_hood)) / 100; };
@@ -3580,15 +3495,14 @@ HashJoin::RoundPlan HashJoin::planRound(size_t keys, size_t bucket_cells_limit, 
     const HashJoinTable & table = *data->tables.front();
     size_t cells = table.bufferSizeInCells();
     const size_t current_bytes = JoinSpillBudget::mul(cells, table.cellSize());
-    const size_t buckets = roundBuckets();
+    const size_t buckets = table.roundBuckets();
     if (buckets)
     {
-        std::tie(plan.bucket_cells, plan.robin_hood) = planBucketCells(table, keys, buckets);
+        std::tie(plan.bucket_cells, plan.robin_hood) = planBucketCells(table, keys);
         plan.bucket_cells = std::max(plan.bucket_cells, min_bucket_cells);
         if (bucket_cells_limit)
             plan.bucket_cells = std::min(plan.bucket_cells, bucket_cells_limit);
-        cells = state.partitions_fixed && table.isPartitioned() ? table.plannedCells(plan.bucket_cells)
-                                                                : std::max(cells, JoinSpillBudget::mul(plan.bucket_cells, buckets));
+        cells = table.plannedCells(plan.bucket_cells);
         const size_t table_bytes = JoinSpillBudget::mul(cells, table.cellSize());
         const size_t raw_increase = table_bytes > current_bytes ? table_bytes - current_bytes : 0;
         const size_t unconsumed = data->table_reserve.load(std::memory_order_relaxed);
@@ -3645,7 +3559,7 @@ HashJoin::RoundPlan HashJoin::planRound(size_t keys, size_t bucket_cells_limit, 
 std::optional<HashJoin::RoundPlan> HashJoin::planWithLargerBuckets(size_t keys, const RoundPlan & plan) const
 {
     const HashJoinTable & table = *data->tables.front();
-    const size_t buckets = roundBuckets();
+    const size_t buckets = table.roundBuckets();
     if (!buckets || !plan.bucket_cells || plan.robin_hood)
         return {};
     /// `shouldUseJoinPrefetch` treats a table up to this size as cache resident. The lookups in such a table do not wait for
@@ -3666,7 +3580,7 @@ HashJoin::RoundPlan HashJoin::withOldBuffers(RoundPlan plan, size_t workers) con
 {
     const HashJoinTable & table = *data->tables.front();
     /// Each worker can resize one bucket at a time. The largest eligible buckets may resize together.
-    if (plan.bucket_cells && table.keys())
+    if (plan.bucket_cells)
         plan.transient_bytes = table.largestBufferBytesBelow(plan.bucket_cells, workers);
     return plan;
 }
@@ -3690,37 +3604,26 @@ size_t HashJoin::cellFlagsBytes(size_t cells) const
 
 bool HashJoin::tryFreezeMapsForProbing(BuildRound & round)
 {
-    /// A partitioned `UInt8` or `UInt16` table becomes a direct-addressed map. During the
-    /// conversion the partitions and their replacement are both live. The flags index the latter.
-    const auto & first = *data->tables.front();
-    const auto fixed = first.fixedMapSize();
-    const size_t new_buffers = JoinSpillBudget::mul(fixed.bytes, data->tables.size());
-    const size_t flags = cellFlagsBytes(fixed.cells ? fixed.cells : first.bufferSizeInCells());
+    const size_t flags = cellFlagsBytes(data->tables.front()->bufferSizeInCells());
     const size_t reserved_flags = delayed->cell_flag_bytes.load(std::memory_order_relaxed);
     const size_t new_flags = flags > reserved_flags ? flags - reserved_flags : 0;
     /// The spill budget already holds the planned flags. The round released its workload
     /// reservation when it closed, so the allocation still needs room for all the flags.
-    const size_t bytes = JoinSpillBudget::add(new_buffers, new_flags);
-    const size_t growth = JoinSpillBudget::add(new_buffers, flags);
-    if (growth)
+    if (flags)
     {
         if (round.checked)
         {
-            if (!round.tryReserve(*data->budget, bytes, growth))
+            if (!round.tryReserve(*data->budget, new_flags, flags))
                 return false;
         }
         else
-            data->budget->acquireUnchecked(bytes);
+            data->budget->acquireUnchecked(new_flags);
         data->flag_bytes.fetch_add(new_flags, std::memory_order_relaxed);
         delayed->cell_flag_bytes.fetch_add(new_flags, std::memory_order_relaxed);
-        if (new_buffers)
-            data->addChargedBytes(data->bucket_bytes, new_buffers);
     }
     for (auto & table : data->tables)
         table->freezeForProbing();
     reinitUsedFlags();
-    if (new_buffers)
-        recomputeBucketBytes();
     return true;
 }
 
@@ -3910,11 +3813,7 @@ size_t HashJoin::tryFreeByEarlyRound(size_t at_least_bytes)
 
 size_t HashJoin::getEmptyJoinBytes() const
 {
-    const auto & table = *data->tables.front();
-    const auto fixed = table.fixedMapSize();
-    const size_t maps = JoinSpillBudget::mul(fixed.bytes, data->tables.size());
-    const size_t flags = cellFlagsBytes(fixed.cells ? fixed.cells : table.bufferSizeInCells());
-    return JoinSpillBudget::add(getRawByteCount(), JoinSpillBudget::add(maps, flags));
+    return JoinSpillBudget::add(getRawByteCount(), cellFlagsBytes(data->tables.front()->bufferSizeInCells()));
 }
 
 void HashJoin::insertStorageJoinBlock(const Block & block)
@@ -3979,7 +3878,7 @@ std::unique_ptr<HashJoin::BuildRound> HashJoin::takeWaitingBlocks()
             round->blocks.push_back({.waiting = std::move(block), .stream = stream});
         waiting.clear();
     }
-    if (data->tables.front()->isPartitioned() && num_blocks)
+    if (data->tables.front()->roundBuckets() > 1 && num_blocks)
         round->max_workers = std::min(num_blocks, state.streams.size());
     return round;
 }
@@ -4030,9 +3929,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     refreshEstimate();
     const size_t keys = state.estimated_keys.load(std::memory_order_relaxed);
     const bool last = &round == state.last_round.get();
-    if (!state.partitions_fixed)
-        fixPartitionCount(/*early=*/!last);
-    const size_t buckets = roundBuckets();
+    const size_t buckets = table.roundBuckets();
     const bool unlimited = data->budget->isUnlimited();
 
     std::optional<JoinPartitionedBuild::Plan> scatter_plan;
@@ -4042,15 +3939,15 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     {
         return key.second->hasDynamicStructure() || hasAggregateFunctionType(right_table_keys.getByName(key.first).type);
     };
-    const bool can_scatter = table.type() != Type::hashed
+    const bool can_scatter = table.type() != Type::two_level_hashed
         || std::ranges::none_of(round.blocks.front().waiting.key_columns, needs_unbounded_scratch);
-    if (table.isPartitioned() && round.max_workers > 1 && can_scatter)
+    if (round.max_workers > 1 && can_scatter)
     {
         size_t key_columns = 0;
         for (const auto & clause : table_join->getClauses())
             key_columns = std::max(key_columns, clause.key_names_right.size());
         scatter_plan.emplace(table, round.max_workers, round.blocks.size(), key_columns, mustKeepRightBlocks());
-        if (table.type() == Type::hashed)
+        if (table.type() == Type::two_level_hashed)
         {
             /// The column types are the same across blocks. Only one clause needs scratch space at a time.
             auto & scratch = scatter_plan->layout.hash_scratch_bytes;
@@ -4109,7 +4006,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
             for (const auto & clause_table : data->tables)
             {
                 const size_t all_keys = JoinSpillBudget::add(clause_table->keys(), state.waiting_rows.load(std::memory_order_relaxed));
-                const size_t cells = clause_table->plannedCells(planGrownBucketCells(*clause_table, all_keys, buckets));
+                const size_t cells = clause_table->plannedCells(planGrownBucketCells(*clause_table, all_keys));
                 cell_bytes = std::max(cell_bytes, JoinSpillBudget::mul(cells, clause_table->cellSize()));
             }
         }
@@ -4117,8 +4014,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     };
 
     RoundPlan plan = withOldBuffers(planRound(keys), round.max_workers);
-    /// A round whose plan could take the join to `max_bytes_in_join` leaves the tables to grow as the keys come, from the sizes
-    /// that the earlier rounds gave them, and takes no sparser plan.
+    /// Avoid a sparser plan when it could take the join over `max_bytes_in_join`.
     const size_t max_bytes_in_join = table_join->sizeLimits().max_bytes;
     const bool may_reach_max_bytes = max_bytes_in_join && state.checks_join_size_limits.load(std::memory_order_relaxed)
         && JoinSpillBudget::add(getTotalByteCount(), plan.bytes()) >= max_bytes_in_join;
@@ -4268,11 +4164,11 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     }
     else
         round.max_workers = 1;
-    if (table.isPartitioned())
-        data->growth_budget.configure(data->total_bytes, table.cellSize(), table.numPartitions(), round.max_workers);
+    if (buckets > 1)
+        data->growth_budget.configure(data->total_bytes, table.cellSize(), buckets, round.max_workers);
 
-    /// A round with `OR`, which sketches no keys, leaves the tables to grow as the keys come too.
-    const bool grows_with_keys = may_reach_max_bytes || !table_join->oneDisjunct();
+    /// `OR` does not sketch keys. A checked round must honor its reservation even near a size limit.
+    const bool grows_with_keys = !checked && (may_reach_max_bytes || !table_join->oneDisjunct());
     if (grows_with_keys)
     {
         for (auto & clause_table : data->tables)
@@ -4284,8 +4180,8 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         if (plan.robin_hood && table.robinHoodOnMemoryPressure())
             ProfileEvents::increment(ProfileEvents::JoinRobinHoodSwitchesOnMemoryPressure, buckets);
     }
-    if (table.isPartitioned() && !std::exchange(state.partitions_counted, true))
-        ProfileEvents::increment(ProfileEvents::HashJoinBuildPartitions, table.numPartitions());
+    if (buckets > 1 && !std::exchange(state.partitions_counted, true))
+        ProfileEvents::increment(ProfileEvents::HashJoinBuildPartitions, buckets);
 
     LOG_TRACE(
         log,
@@ -4485,18 +4381,9 @@ size_t HashJoin::closeRound(BuildRound & round, bool repeated)
     round.timer.reset();
     auto & state = *delayed;
     state.rounds_closed.fetch_add(1, std::memory_order_release);
-    /// Only successful rounds can feed the next known-key lookup or the probe. Creating empty
-    /// partitions during refusal or exception handling could exceed the remaining memory.
-    if (!round.stopped(state))
-    {
-        for (auto & table : data->tables)
-        {
-            const size_t bytes_before = table->bufferBytes();
-            table->publishPartitionDescriptors();
-            if (const size_t created = table->bufferBytes() - bytes_before)
-                data->addPooledBytes(data->bucket_bytes, data->table_reserve, created);
-        }
-    }
+    /// Even after a refusal, other streams may look up known keys until the join switches.
+    if (repeated && canFilterKnownKeys())
+        data->tables.front()->computeBucketPrefixes();
     if (round.checked && data->budget->exhausted())
         state.round_refused.store(true, std::memory_order_relaxed);
     /// A round that stopped early hands the blocks that it did not insert whole over to another algorithm.

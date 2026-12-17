@@ -21,6 +21,9 @@ struct PartitionToInsert;
 
 using PartitionMask = UInt64;
 
+template <typename Map>
+constexpr bool supports_partitioned_build = Map::NUM_BUCKETS == NUM_HASH_TABLE_BUCKETS && !is_partitioned_fixed_table<Map>;
+
 /// Scattered string views borrow the input columns until all partitions finish inserting.
 struct InputBlock
 {
@@ -147,7 +150,7 @@ struct Layout
     size_t hash_scratch_bytes = 0;
     [[nodiscard]] size_t temporaryBytes(size_t source_rows) const;
     [[nodiscard]] size_t retainedBytes(size_t rows, size_t source_rows) const;
-    [[nodiscard]] size_t maxOutputBytes(size_t rows, size_t partitions) const;
+    [[nodiscard]] size_t maxOutputBytes(size_t rows) const;
     [[nodiscard]] size_t bufferBytes(size_t rows) const;
 };
 
@@ -159,7 +162,6 @@ struct Plan
     [[nodiscard]] size_t bytesToReserve(size_t available, size_t cell_bytes);
 
     Layout layout;
-    size_t partition_count;
     size_t worker_count;
     size_t queue_lock_count;
     size_t block_count;
@@ -225,7 +227,6 @@ struct SharedBuild
     ~SharedBuild();
 
     const Layout layout;
-    const size_t partition_count;
     const size_t queue_lock_count;
     const size_t worker_count;
     const size_t preferred_insert_rows;

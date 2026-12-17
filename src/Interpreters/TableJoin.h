@@ -180,7 +180,6 @@ private:
     const bool join_runtime_filter_from_fixed_hash_table = false;
     /// The planner turns it off for a join that is faster with exact keys, see `shouldPackStringJoinKeys` in `PlannerJoins.cpp`.
     bool enable_packed_string_keys_in_hash_join = false;
-    const size_t hash_join_parallel_threshold = 0;
 
     /// Decision by the planner whether to enable row store tranformation or not.
     NameSet row_store_candidate_columns;
@@ -297,7 +296,6 @@ public:
     JoinStrictness strictness() const;
     bool sameStrictnessAndKind(JoinStrictness, JoinKind) const;
     const SizeLimits & sizeLimits() const { return size_limits; }
-    size_t parallelHashJoinThreshold() const { return hash_join_parallel_threshold; }
 
     VolumePtr getGlobalTemporaryVolume() { return tmp_volume; }
 

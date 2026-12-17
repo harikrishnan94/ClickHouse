@@ -66,16 +66,6 @@ char * scratchLines(ScatterScratch & scratch)
     return reinterpret_cast<char *>((end_of_fills + LINE_BYTES - 1) & ~static_cast<uintptr_t>(LINE_BYTES - 1));
 }
 
-/// The elements of `ScatterScratch::cursors` for `fanout` pieces in `mode`: a cursor per piece, and in `StoreMode::Combined` room
-/// for the fill offsets and the cache-aligned staging lines after them.
-size_t scratchElements(size_t fanout, StoreMode mode)
-{
-    size_t spare_bytes = 0;
-    if (mode == StoreMode::Combined)
-        spare_bytes = fanout * sizeof(UInt32) + LINE_BYTES - 1 + fanout * LINE_BYTES;
-    return fanout + (spare_bytes + sizeof(char *) - 1) / sizeof(char *);
-}
-
 enum class Kind : UInt8
 {
     None,
@@ -1096,7 +1086,7 @@ VectorWithMemoryTracking<size_t> countRowsPerPiece(std::span<const std::span<con
     if (num_pieces <= HIST_INTERLEAVE_MAX_FANOUT)
     {
         PaddedPODArray<size_t> lanes;
-        lanes.resize_fill(histogramLaneCount(num_pieces), 0);
+        lanes.resize_fill(4 * num_pieces, 0);
         for (const auto & source_ids : ids)
             histogramImpl(source_ids.data(), source_ids.size(), counts.data(), lanes.data(), num_pieces);
         reduceLanesImpl(counts.data(), lanes.data(), num_pieces);
@@ -1133,7 +1123,10 @@ StoreMode chooseStoreMode(size_t width, size_t pieces, size_t rows, bool allow_c
 
 void ScatterScratch::init(size_t fanout, StoreMode mode_)
 {
-    const size_t elements = scratchElements(fanout, mode_);
+    size_t spare_bytes = 0;
+    if (mode_ == StoreMode::Combined)
+        spare_bytes = fanout * sizeof(UInt32) + LINE_BYTES - 1 + fanout * LINE_BYTES;
+    const size_t elements = fanout + (spare_bytes + sizeof(char *) - 1) / sizeof(char *);
     if (cursors.capacity() != elements)
     {
         PaddedPODArray<char *> exact;
@@ -1144,15 +1137,6 @@ void ScatterScratch::init(size_t fanout, StoreMode mode_)
     cursors.resize_fill(fanout, nullptr);
     if (mode_ == StoreMode::Combined)
         std::fill_n(scratchFills(*this), fanout, 0);
-}
-
-size_t ScatterScratch::maxBytes(size_t fanout)
-{
-    /// A width that combining supports, and enough rows for it.
-    const StoreMode mode = chooseStoreMode(sizeof(UInt64), fanout, std::numeric_limits<size_t>::max(), /*allow_combining=*/true);
-    using Cursors = PaddedPODArray<char *>;
-    return PODArrayDetails::minimum_memory_for_elements(
-        scratchElements(fanout, mode), sizeof(char *), Cursors::pad_left, Cursors::pad_right);
 }
 
 void ScatterScratch::seed(size_t piece, char * cursor)

@@ -41,6 +41,8 @@ constexpr bool copiesKeysToArena(HashJoin::Type type)
     {
         case key_string:
         case key_fixed_string:
+        case two_level_key_string:
+        case two_level_key_fixed_string:
         case low_cardinality_key_string:
         case low_cardinality_key_fixed_string: return true;
         default: return false;
@@ -171,35 +173,8 @@ KeyGetter createJoinKeyGetter(const ColumnRawPtrs & key_columns, const Sizes & k
     return getter;
 }
 
-/// The table object of the key type `TYPE`: a `JoinMapForms`, or a map that has only the single form.
 template <HashJoin::Type TYPE, typename Maps>
-using JoinTableOf = typename std::remove_cvref_t<decltype(std::declval<Maps &>().template mapOf<TYPE>())>::element_type;
-
-namespace detail
-{
-
-template <typename Table>
-struct JoinFormsOf
-{
-    using Single = Table;
-    using Partitioned = void;
-};
-template <typename Single_, typename Partitioned_>
-struct JoinFormsOf<JoinMapForms<Single_, Partitioned_>>
-{
-    using Single = Single_;
-    using Partitioned = Partitioned_;
-};
-
-}
-
-/// The single form of the key type `TYPE`: a `JoinSingleView` of a hash map, or a direct-addressed map.
-template <HashJoin::Type TYPE, typename Maps>
-using JoinMapOf = typename detail::JoinFormsOf<JoinTableOf<TYPE, Maps>>::Single;
-
-/// The partitioned form of the key type `TYPE`, a `JoinPartitionedView`, or `void` for a key type that has only the single form.
-template <HashJoin::Type TYPE, typename Maps>
-using JoinPartitionedFormOf = typename detail::JoinFormsOf<JoinTableOf<TYPE, Maps>>::Partitioned;
+using JoinMapOf = typename std::remove_cvref_t<decltype(std::declval<Maps &>().template mapOf<TYPE>())>::element_type;
 
 namespace detail
 {
@@ -249,12 +224,8 @@ void insertKey(MutableColumns & columns, const KeyLayout & layout, std::string_v
 
 }
 
-/// The hash table of one `ON` disjunct of a `HashJoin`. All the tables of a join have one key type. `visitForm` takes that type
+/// The hash table of one `ON` disjunct of a `HashJoin`. All the tables of a join have one key type. `mapOf` takes that type
 /// as a template argument, so the probe switches on it once per block. The other methods switch on the stored type.
-///
-/// The table has the single form, one map, or the partitioned form, see `JoinPartitionedView`. A round gives each map the size
-/// to start from, see `setRoundBucketSize`, and each map grows as its grower decides, unless the round refuses the growth, see
-/// `insert`.
 class HashJoinTable
 {
 public:
@@ -262,10 +233,11 @@ public:
     /// Where a walk over the cells resumes.
     using Cursor = std::any;
 
-    /// The parallel layout partitions all keys except `LowCardinality`. In `RobinHoodMode::OnMemoryPressure`,
-    /// `growth_budget` must outlive the table.
+    /// `key_class` is the key type of a one-bucket map. A two-level `layout` turns it into the two-level type.
+    /// `robin_hood_mode` says when a two-level map may switch to the Robin Hood mode.
+    /// In the mode `OnMemoryPressure` the buckets ask `growth_budget`, which must outlive the table.
     HashJoinTable(
-        Type key_type_,
+        Type key_class,
         Sizes key_sizes_,
         JoinKind kind,
         JoinStrictness strictness,
@@ -288,12 +260,6 @@ public:
 
     template <typename Maps>
     bool holds() const { return std::holds_alternative<Maps>(maps); }
-
-    bool isPartitioned() const { return num_partitions > 1; }
-    size_t numPartitions() const { return num_partitions; }
-    /// Whether a lookup can read the table: false for the partitioned form while its partitions are not published, see
-    /// `publishPartitionDescriptors`.
-    bool lookupsReady() const;
 
     /// The arena of build stream `stream`. No other call may use it at the same time.
     Arena & arena(size_t stream) { return *arenas[stream]; }
@@ -340,63 +306,65 @@ public:
         absl::FunctionRef<void(size_t, bool)> add_bytes,
         absl::FunctionRef<bool(size_t)> reserve_arena);
 
-    /// Creates partition `p` of the partitioned form if it is missing, see `JoinPartitionedView::createMissingPartition`, and
-    /// returns the bytes of the partition it created. Calls for different partitions may run at the same time, while no insert
-    /// or publish runs.
-    size_t createMissingPartition(size_t p);
+    /// Set the size while no inserts run. Each bucket's first writer allocates its buffer.
+    void setRoundBucketSize(size_t cells, bool robin_hood, bool may_grow)
+    {
+        round_cells = cells;
+        round_robin_hood = robin_hood;
+        bucket_states.fill({.stop = {.growth_disabled = !may_grow}});
+    }
 
-    /// The maps that a round sizes, a bucket each: the partitions, one for the single form, and zero for a direct-addressed map,
-    /// which has all its cells from the start.
-    size_t roundBuckets() const;
+    void leaveRoundUnsized() { setRoundBucketSize(0, false, true); }
 
-    /// Set a power-of-two partition count from 2 through `2^15` once before the first round. `sketchKeys` may run concurrently.
-    void setPartitionCount(size_t partitions);
-
-    /// Each map that the next round inserts into gets at least `cells` cells at its first insert of the round, in the Robin Hood
-    /// mode if `robin_hood` or `robinHoodBucket`, and fills up to `roundMaxFillPercent`. It grows past that only if `may_grow`.
-    /// Call while no insert runs.
-    void setRoundBucketSize(size_t cells, bool robin_hood, bool may_grow);
-
-    /// Each map that the next round inserts into reserves `min_round_keys` keys at its first insert of the round, and grows as
-    /// the keys come. Call while no insert runs.
-    void leaveRoundUnsized();
-
-    /// Publishes the partitions for the lookups of the partitioned form, see `JoinPartitionedView::publishPartitionDescriptors`.
-    /// Call after a round, while no insert runs. Nothing to do for the single form.
-    void publishPartitionDescriptors();
+    /// Only the worker that owns this bucket touches its state.
+    template <typename Bucket>
+    const JoinGrowthStop & prepareBucket(Bucket & bucket, size_t index)
+    {
+        auto & state = bucket_states[index];
+        if (!state.prepared)
+        {
+            sizeBucket(bucket, state.stop);
+            state.prepared = true;
+        }
+        return state.stop;
+    }
 
     /// Whether a round puts a bucket of `cells` cells in the Robin Hood mode for its size alone, see `enable_robin_hood_hash_for_joins`.
     bool robinHoodBucket(size_t cells) const
     {
-        return robin_hood_buckets == RobinHoodMode::Always && cells >= JoinPartitionGrower::robin_hood_min_buffer_size;
+        return robin_hood_buckets == RobinHoodMode::Always && cells >= HashJoin::JoinTwoLevelHashTableGrower::robin_hood_min_buffer_size;
     }
 
     /// Whether a round may size the buckets in the Robin Hood mode to fit in the spill budget or in the memory that the query
     /// has left, see `enable_robin_hood_hash_under_memory_pressure`.
     bool robinHoodOnMemoryPressure() const { return robin_hood_buckets == RobinHoodMode::OnMemoryPressure; }
 
-    /// The fill above which a map that a round sized to `cells` cells grows, in the Robin Hood mode if `robin_hood`.
+    /// The fill above which an insert of a round grows a bucket of `cells` cells, in the Robin Hood mode if `robin_hood`.
     size_t roundMaxFillPercent(size_t cells, bool robin_hood) const
     {
-        return robin_hood || robinHoodBucket(cells) ? JoinPartitionGrower::robin_hood_max_fill_percent : round_max_fill_percent;
+        return robin_hood || robinHoodBucket(cells) ? HashJoin::JoinTwoLevelHashTableGrower::robin_hood_max_fill_percent
+                                                    : round_max_fill_percent;
     }
 
-    /// The cells that a partition that reserved `min_round_keys` keys grows to while `keys` keys come, 0 if it ends in the Robin
-    /// Hood mode. For the single form, the cells that its map, with `JoinSingleMapGrower`, grows to. The plans of the rounds read
-    /// it, see `HashJoin::planWithLargerBuckets`.
-    size_t grownBucketCells(size_t keys) const;
+    /// The buckets that a round sizes, 0 for a map that has all its cells from the start.
+    size_t roundBuckets() const;
 
-    /// The keys that a map reserves in a round that does not size it, see `leaveRoundUnsized`.
+    /// Existing buckets can be larger than the size chosen for this round.
+    size_t plannedCells(size_t cells) const;
+    /// During a resize, up to `count` writers can still hold the buffers being replaced.
+    size_t largestBufferBytesBelow(size_t cells, size_t count) const;
+
     static constexpr size_t min_round_keys = 128;
+    /// Cells reached by growing from `min_round_keys`. Zero if the bucket ends in Robin Hood mode.
+    size_t grownBucketCells(size_t keys) const;
 
     /// Adds to `sketch` the keys of the rows that `insert` takes, skipping those with a `NULL` key or filtered out by the
     /// `ON` mask. The sketch belongs to the caller's build stream.
     void sketchKeys(const InsertRows & rows, JoinKeySketch & sketch) const;
 
-    /// Scans for the non-joined rows of a join with a used flag per cell. Share `share` of `num_shares` walks its slice of the
-    /// partitions, or of the cells if there are fewer partitions than shares, from `cursor`. Appends to `words` the refs of
-    /// the cells whose flag is unset, and stops once `max_rows` rows are appended. Skips a partition whose keys are all used.
-    /// Returns the rows appended.
+    /// Scans for the non-joined rows of a join with a used flag per cell. Walks the buckets `b` with `b % num_shares == share`
+    /// from `cursor`. Appends to `words` the refs of the cells whose flag is unset, and stops once `max_rows` rows are appended.
+    /// Skips the walk when every key of these buckets is used. Returns the rows appended.
     template <typename Maps>
     size_t scanNotJoined(
         Cursor & cursor,
@@ -437,13 +405,14 @@ public:
     template <typename Maps, typename F>
     void forEachMapped(F && f)
     {
-        dispatchType([&]<Type TYPE>() { tableOf<TYPE, Maps>(*this).forEachMapped(std::forward<F>(f)); });
+        dispatchType([&]<Type TYPE>() { typedMap<TYPE, Maps>(*this).forEachMapped(std::forward<F>(f)); });
     }
 
-    /// Moves the partitions of a `UInt8` or `UInt16` key into the direct-addressed map, publishes the cells of the other
-    /// partitions, and computes the cell range of the single form, AMAC support and the Robin Hood summary. Call after the
-    /// last `insert`.
+    /// Computes bucket cell ranges and prefix sums, direct-addressed min/max bounds, and AMAC support. Call after the last `insert`.
     void freezeForProbing();
+    /// Computes the bucket prefixes of a two-level map, which number its cells for a lookup of the probe, without the rest of
+    /// `freezeForProbing`. Call it after a round, while no insert runs.
+    void computeBucketPrefixes();
 
     bool shouldUseAmacLookup(HashJoinAmacMode mode) const
     {
@@ -454,25 +423,13 @@ public:
         return amac_support == AmacSupport::LargeTable;
     }
 
-    /// Which partitions of the frozen table are in the Robin Hood mode. `None` for the single form, which has no such mode.
-    JoinRobinHoodSummary robinHoodSummary() const { return robin_hood_summary; }
+    bool hasRobinHoodBuckets() const { return has_robin_hood_buckets; }
     /// Whether each bucket is in the Robin Hood mode, indexed by the bucket number.
     const bool * bucketIsRobinHood() const { return bucket_is_robin_hood.data(); }
 
     size_t bufferBytes() const;
     size_t bufferSizeInCells() const;
     size_t cellSize() const;
-    /// Budget at least `cells` per partition, preserving larger buffers.
-    size_t plannedCells(size_t cells) const;
-    size_t largestBufferBytesBelow(size_t cells, size_t count) const;
-
-    /// Both fields are zero unless probing replaces `UInt8` or `UInt16` partitions with a fixed map.
-    struct FixedMapSize
-    {
-        size_t cells = 0;
-        size_t bytes = 0;
-    };
-    FixedMapSize fixedMapSize() const;
 
     /// Replaces the map of a `key32` or `key64` table with a direct-addressed one if its keys span a small enough range. That
     /// map reads keys relative to the key range. Sets the key type and the key range of the table, and returns whether it did.
@@ -482,49 +439,28 @@ public:
     /// `SharedFixedHashTableRuntimeFilter`. For any other map, returns an empty function.
     std::function<ColumnPtr(const ColumnWithTypeAndName &)> makeSharedRuntimeFilter(bool build_signed) const;
 
-    /// The partitions and keys that `clearInParallel` splits. An `ASOF` cell owns a heap lookup, so a large `ASOF` map is worth
-    /// clearing in parallel. Zero for any other map, and for the single form.
+    /// The buckets and keys that `clearInParallel` splits. An `ASOF` cell owns a heap lookup, so a large `ASOF` map is worth
+    /// clearing in parallel. Zero for any other map, and for a map whose buckets share one buffer.
     struct ParallelClearWork
     {
-        size_t partitions = 0;
+        size_t buckets = 0;
         size_t keys = 0;
     };
     ParallelClearWork parallelClearWork() const;
 
-    /// Clears the partitions of an `ASOF` map in `num_jobs` jobs and passes them to `schedule`.
+    /// Clears the buckets of an `ASOF` map in `num_jobs` jobs and passes them to `schedule`.
     /// `schedule` must run them before the table is destroyed.
     void clearInParallel(size_t num_jobs, absl::FunctionRef<void(std::function<void()>)> schedule);
 
     /// Frees the maps. The table stays, so that a concurrent `keys` stays valid.
     void releaseMaps();
 
-    /// The single form of the key type `TYPE`, which must be `type()`.
+    /// The map of the key type `TYPE`, which must be `type()`.
     template <Type TYPE, typename Maps>
     const JoinMapOf<TYPE, Maps> & mapOf() const
     {
-        chassert(key_type == TYPE && !isPartitioned());
-        const auto & table = tableOf<TYPE, Maps>(*this);
-        if constexpr (is_join_map_forms<std::remove_cvref_t<decltype(table)>>)
-            return *table.single;
-        else
-            return table;
-    }
-
-    /// Calls `f` with the form that the table has, single or partitioned. `TYPE` must be `type()`.
-    template <Type TYPE, typename Maps, typename Self, typename F>
-    ALWAYS_INLINE static decltype(auto) visitFormOf(Self & self, F && f)
-    {
-        chassert(self.key_type == TYPE);
-        auto & table = tableOf<TYPE, Maps>(self);
-        if constexpr (is_join_map_forms<std::remove_cvref_t<decltype(table)>>)
-            return table.visit(std::forward<F>(f));
-        else
-            return std::forward<F>(f)(table);
-    }
-    template <Type TYPE, typename Maps, typename F>
-    ALWAYS_INLINE decltype(auto) visitForm(F && f) const
-    {
-        return visitFormOf<TYPE, Maps>(*this, std::forward<F>(f));
+        chassert(key_type == TYPE);
+        return typedMap<TYPE, Maps>(*this);
     }
 
     /// Calls `f.template operator()<Maps>()` with the maps kind of the table.
@@ -553,25 +489,10 @@ private:
     friend struct JoinPartitionedBuild::BuildTask;
 
     template <Type TYPE, typename Maps, typename Self>
-    static auto & tableOf(Self & self)
+    static auto & typedMap(Self & self)
     {
         return *std::get<Maps>(self.maps).template mapOf<TYPE>();
     }
-
-    /// Gives `size` and `may_grow` to the form of the table, for `setRoundBucketSize` and `leaveRoundUnsized`.
-    void setFormsRoundSize(const JoinRoundSize & size, bool may_grow);
-
-    /// Switches the empty table to `2^partition_bits` partitions, which take `robin_hood_mode` and `growth_budget`. A
-    /// `LowCardinality` key stays in the single form.
-    void usePartitions(size_t partition_bits, RobinHoodMode robin_hood_mode, HashTableGrowthBudget * growth_budget);
-
-    /// Moves the partitions of a `key8` or `key16` table into its direct-addressed single form.
-    template <Type TYPE, typename Maps>
-    void collapsePartitions(Maps & maps_);
-
-    /// Calls `f(form)` with the form that the table has, single or partitioned, if its map was created.
-    template <typename F>
-    void visitStoredForm(F && f) const;
 
     [[noreturn]] static void throwKeysNotRecoverable(Type type);
 
@@ -584,6 +505,16 @@ private:
         absl::FunctionRef<void(size_t, bool)> add_bytes,
         absl::FunctionRef<bool(size_t)> reserve_arena);
 
+    template <typename Bucket>
+    void sizeBucket(Bucket & bucket, JoinGrowthStop & stop)
+    {
+        if (round_cells)
+            bucket.resizeWithMaxFill(round_cells, roundMaxFillPercent(round_cells, round_robin_hood), round_robin_hood);
+        else
+            bucket.reserve(min_round_keys);
+        bucket.getGrower().growth_stop = &stop;
+    }
+
     template <Type TYPE, typename Maps>
     size_t scanNotJoinedTyped(
         Cursor & cursor,
@@ -593,62 +524,30 @@ private:
         size_t max_rows,
         PaddedPODArray<UInt64> & words) const;
 
-    template <typename Iterator>
-    struct PartitionCursor
-    {
-        size_t partition = 0;
-        /// A default-constructed iterator marks a partition that the walk has not entered yet.
-        Iterator it;
-    };
-
     template <Type TYPE, typename Maps, typename F>
     size_t forEachCellTyped(Cursor & cursor, size_t max_rows, F && f) const
     {
-        if (!std::get<Maps>(maps).template mapOf<TYPE>())
+        using Map = JoinMapOf<TYPE, Maps>;
+        using Iterator = typename Map::const_iterator;
+
+        const auto & map_ptr = std::get<Maps>(maps).template mapOf<TYPE>();
+        if (!map_ptr)
             return 0;
-        return visitForm<TYPE, Maps>(
-            [&]<typename Form>(const Form & form) -> size_t
-            {
-                size_t rows = 0;
-                if constexpr (is_join_partitioned_view<Form>)
-                {
-                    using Iterator = typename Form::map_type::const_iterator;
-                    if (!cursor.has_value())
-                        cursor = std::make_any<PartitionCursor<Iterator>>();
-                    auto & pc = std::any_cast<PartitionCursor<Iterator> &>(cursor);
-                    for (; pc.partition < form.numPartitions(); ++pc.partition)
-                    {
-                        const auto * map = form.partitionOrNull(pc.partition);
-                        if (!map)
-                            continue;
-                        if (pc.it == Iterator())
-                            pc.it = map->begin();
-                        for (auto end = map->end(); pc.it != end;)
-                        {
-                            rows += f(pc.it->getKey(), pc.it->getMapped());
-                            ++pc.it;
-                            if (rows >= max_rows)
-                                return rows;
-                        }
-                        pc.it = Iterator();
-                    }
-                }
-                else
-                {
-                    using Iterator = typename Form::const_iterator;
-                    if (!cursor.has_value())
-                        cursor = std::make_any<Iterator>(form.begin());
-                    Iterator & it = std::any_cast<Iterator &>(cursor);
-                    for (auto end = form.end(); it != end;)
-                    {
-                        rows += f(it->getKey(), it->getMapped());
-                        ++it;
-                        if (rows >= max_rows)
-                            break;
-                    }
-                }
-                return rows;
-            });
+        const Map & map = *map_ptr;
+
+        if (!cursor.has_value())
+            cursor = std::make_any<Iterator>(map.begin());
+        Iterator & it = std::any_cast<Iterator &>(cursor);
+
+        size_t rows = 0;
+        for (auto end = map.end(); it != end;)
+        {
+            rows += f(it->getKey(), it->getMapped());
+            ++it;
+            if (rows >= max_rows)
+                break;
+        }
+        return rows;
     }
 
     template <Type TYPE, typename Maps>
@@ -729,14 +628,18 @@ private:
     static constexpr size_t min_arena_chunk_bytes = 64 * 1024;
     static constexpr size_t max_arena_chunk_bytes = 4 * 1024 * 1024;
     size_t arena_chunk_bytes = 0;
-    /// The fill above which a map that a round sized grows, unless it is in the Robin Hood mode.
+    /// A bucket that a round sized grows only once it is filled above this, unless it is in the Robin Hood mode.
     static constexpr size_t round_max_fill_percent = 75;
-    /// 1 for the single form.
-    size_t num_partitions = 1;
-    /// When the maps switch to the Robin Hood mode.
+    struct BucketState
+    {
+        JoinGrowthStop stop;
+        bool prepared = false;
+    };
+    std::array<BucketState, NUM_HASH_TABLE_BUCKETS> bucket_states{};
+    size_t round_cells = 0;
+    bool round_robin_hood = false;
+    /// When the buckets of the maps switch to the Robin Hood mode.
     RobinHoodMode robin_hood_buckets = RobinHoodMode::Never;
-    /// Set by `setRoundBucketSize` and `leaveRoundUnsized` while no insert runs.
-    bool round_refuses_growth = false;
     std::atomic<size_t> num_keys = 0;
     enum class AmacSupport : uint8_t
     {
@@ -745,7 +648,7 @@ private:
         LargeTable,
     };
     AmacSupport amac_support = AmacSupport::Unsupported;
-    JoinRobinHoodSummary robin_hood_summary = JoinRobinHoodSummary::None;
+    bool has_robin_hood_buckets = false;
     std::array<bool, NUM_HASH_TABLE_BUCKETS> bucket_is_robin_hood{};
 };
 
