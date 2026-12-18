@@ -450,8 +450,16 @@ size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
     const size_t minimum = bytes();
     const size_t limit = JoinSpillBudget::add(minimum, available);
     size_t upper = std::min({total_output_bytes, target, limit});
-    if (upper <= output_capacity || block_count / worker_count < 2)
+    if (upper <= output_capacity)
         return 0;
+
+    /// More output can wait for insertion even when each scatter processes one block.
+    if (!can_batch || block_count / worker_count < 2)
+    {
+        const size_t extra = std::min(available, upper - output_capacity);
+        output_capacity += extra;
+        return extra;
+    }
 
     /// A larger batch also retains more keys and partition IDs.
     const auto retained = [&](size_t output)

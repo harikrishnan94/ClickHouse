@@ -3991,16 +3991,16 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         }
     }
     const size_t room = query_room > required ? query_room - required : 0;
-    /// Every worker can process one whole block. Only larger batches need a reservation.
+    /// Each worker can process one whole block. Reserve space for additional output and larger batches.
     /// The query memory tracker still checks every allocation.
     const size_t used = data->budget->getUsed();
     const size_t limit = data->budget->getLimit();
     const size_t spill_room = used < limit ? limit - used - 1 : 0;
     const size_t working_bytes = scatter_plan.bytes();
     const size_t available = std::min(room > working_bytes ? room - working_bytes : 0, spill_room);
-    if (scatter_plan.can_batch && available)
+    if (available)
     {
-        /// Batching must leave space for a worker's first arena request and for the unused
+        /// Extra scatter space must leave room for a worker's first arena request and for the unused
         /// tail of its last chunk. Only actual arena requests draw on this space.
         size_t keep_free = plan.transient_bytes;
         if (checked && (table.holds<MapsAll>() || state.copies_keys_to_arena))
