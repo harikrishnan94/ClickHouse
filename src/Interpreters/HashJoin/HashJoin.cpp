@@ -645,13 +645,18 @@ struct HashJoin::BuildRound
 
     bool nextClause(const DelayedBuild & state, size_t clauses)
     {
-        if (!scatter || stopped(state) || clause + 1 == clauses)
+        if (!scatter || stopped(state))
             return false;
-
-        ++clause;
+        if (++clause == clauses)
+        {
+            const size_t end_block = scatter->endBlock();
+            if (end_block == blocks.size())
+                return false;
+            scatter->first_block = end_block;
+            clause = 0;
+        }
         workers.store(0, std::memory_order_relaxed);
-        scatter->next_block.store(0, std::memory_order_relaxed);
-        scatter->unpublished_blocks.store(blocks.size(), std::memory_order_relaxed);
+        scatter->startStep();
         return true;
     }
 
@@ -4093,6 +4098,11 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         auto & waiting = block.waiting;
         round.scatter->blocks.push_back({waiting.key_columns, waiting.join_masks, waiting.selector, waiting.stored->block_no});
     }
+    /// If the projected tables leave no room, advance the clauses together one block at a time.
+    /// This lets `JoinGrowthBudget` see which tables grow together.
+    round.scatter->blocks_per_step = multiple_clauses && room == 0 ? round.max_workers : round.blocks.size();
+    round.scatter->startStep();
+
     if (buckets > 1)
         data->growth_budget.configure(data->total_bytes, table.cellSize(), buckets, round.max_workers);
 
@@ -4185,8 +4195,11 @@ void HashJoin::insertRoundBlocks(BuildRound & round)
         round.stop.store(true, std::memory_order_relaxed);
         round.scatter->stop();
         /// With one worker, unpublished blocks form an untouched suffix. `StorageJoin` drops them on failure.
-        if (round.max_workers == 1 && round.clause == 0)
-            giveBackBlocks(round, round.blocks.size() - round.scatter->unpublished_blocks.load(std::memory_order_relaxed));
+        if (round.max_workers == 1)
+        {
+            const size_t unpublished = round.clause == 0 ? round.scatter->unpublished_blocks.load(std::memory_order_relaxed) : 0;
+            giveBackBlocks(round, round.scatter->endBlock() - unpublished);
+        }
         throw;
     }
 }
@@ -4345,11 +4358,11 @@ size_t HashJoin::beginNextBuildStep(SpillCheck spill_check, bool refusal_frees_m
                 throw;
             }
             state.stage.store(DelayedBuild::Stage::LastRound, std::memory_order_relaxed);
-            return data->build_streams.size();
+            return state.last_round->max_workers;
         case DelayedBuild::Stage::LastRound:
         {
             if (state.last_round->nextClause(state, data->tables.size()))
-                return data->build_streams.size();
+                return state.last_round->max_workers;
             /// Before the close erases the blocks that the tables do not refer to.
             updatePeakBuildBytes(getTotalByteCount());
             /// Taken out of the state before the close, which can throw after it erased blocks of the round, so that no later

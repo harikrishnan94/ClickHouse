@@ -58,13 +58,14 @@ std::optional<InputBatch> BuildWorker::claimInputBatch()
 {
     const auto & layout = build.layout;
     const size_t per_worker_bytes = build.output_capacity / build.worker_count;
+    const size_t end_block = build.endBlock();
     size_t first = build.next_block.load(std::memory_order_relaxed);
-    while (first < build.blocks.size() && !build.stopped())
+    while (first < end_block && !build.stopped())
     {
         InputBatch batch;
         size_t retained_bytes = 0;
         size_t end = first;
-        while (end < build.blocks.size() && end - first < build.max_blocks_per_batch)
+        while (end < end_block && end - first < build.max_blocks_per_batch)
         {
             const auto & block = build.blocks[end];
             const size_t rows = block.selector.size();
@@ -250,6 +251,12 @@ void BuildWorker::waitForSpaceOrPartition(size_t bytes_needed)
 
     WaitingWorker waiting(build.wakeup);
     build.wakeup.work_or_space_available.wait(waiting.lock, can_continue);
+}
+
+void SharedBuild::startStep()
+{
+    next_block.store(first_block, std::memory_order_relaxed);
+    unpublished_blocks.store(endBlock() - first_block, std::memory_order_relaxed);
 }
 
 void SharedBuild::finishScattering(size_t blocks_scattered)
@@ -502,7 +509,6 @@ SharedBuild::SharedBuild(const Plan & plan, const std::atomic<bool> & cancelled_
     , queue_ready(worker_count)
     , first_block_no(plan.first_block_no)
     , referenced_blocks(plan.referencedBlockCount())
-    , unpublished_blocks(plan.block_count)
     , available_output_bytes(output_capacity)
     , cancelled(cancelled_)
     , wakeup(wakeup_)

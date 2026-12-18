@@ -5,6 +5,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <limits>
@@ -239,13 +240,17 @@ struct SharedBuild
     VectorWithMemoryTracking<InputBlock> blocks;
     const UInt32 first_block_no;
     VectorWithMemoryTracking<UInt8> referenced_blocks;
+    size_t first_block = 0;
+    size_t blocks_per_step = 0;
     std::atomic<size_t> next_block{0};
-    std::atomic<size_t> unpublished_blocks;
+    std::atomic<size_t> unpublished_blocks{0};
     std::atomic<size_t> available_output_bytes;
     std::atomic<bool> stop_requested{false};
     const std::atomic<bool> & cancelled;
     Wakeup & wakeup;
 
+    [[nodiscard]] size_t endBlock() const { return std::min(first_block + blocks_per_step, blocks.size()); }
+    void startStep();
     [[nodiscard]] bool stopped() const noexcept { return stop_requested.load() || cancelled.load(); }
     void stop() noexcept;
     bool tryReserveOutput(size_t bytes) noexcept;
