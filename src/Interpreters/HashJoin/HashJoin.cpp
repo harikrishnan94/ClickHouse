@@ -3920,11 +3920,10 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     const bool multiple_clauses = !table_join->oneDisjunct();
 
     auto scatter_plan = planScatter(round);
-    const size_t requested_workers = scatter_plan.worker_count;
-    round.max_workers = requested_workers;
+    round.max_workers = scatter_plan.worker_count;
     const size_t query_room = getQueryRoom();
-    /// One whole block must fit under the query and workload limits. Its working memory
-    /// does not count against the spill threshold and never requires an extra reservation.
+    /// Even the smallest build needs one block beside the table. Use that lower bound
+    /// to choose the table size without reserving workspace or reducing parallelism.
     const size_t minimum_workspace = scatter_plan.minimumBytes();
 
     RoundPlan plan = withOldBuffers(planRound(keys), round.max_workers);
@@ -4053,12 +4052,13 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         }
     }
     const size_t room = query_room > required ? query_room - required : 0;
-    scatter_plan.useSingleBlocks(room);
-    round.max_workers = scatter_plan.worker_count;
+    /// Every worker can process one whole block. Only larger batches need a reservation.
+    /// The query memory tracker still checks every allocation.
     const size_t used = data->budget->getUsed();
     const size_t limit = data->budget->getLimit();
-    const size_t spare = room > scatter_plan.bytes() ? room - scatter_plan.bytes() : 0;
-    size_t available = std::min(spare, used < limit ? limit - used - 1 : 0);
+    const size_t spill_room = used < limit ? limit - used - 1 : 0;
+    const size_t working_bytes = scatter_plan.bytes();
+    const size_t available = std::min(room > working_bytes ? room - working_bytes : 0, spill_room);
     if (scatter_plan.can_batch && available)
     {
         /// Batching must leave space for a worker's first arena request and for the unused
@@ -4078,7 +4078,6 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         if (extra && round.tryReserve(*data->budget, extra, extra, keep_free))
         {
             scatter_plan = batched;
-            available -= extra;
             round.scatter_budget = data->budget;
             round.extra_scatter_bytes = extra;
             ProfileEvents::increment(ProfileEvents::HashJoinBuildScatterReservedBytes, extra);
@@ -4086,10 +4085,10 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     }
     if (checked)
     {
-        round.extra_growth = available;
+        round.extra_growth = std::min(room, spill_room) - round.extra_scatter_bytes;
         /// Limit speculative requests so one worker cannot take every worker's first chunk.
         /// A single row can still request the next chunk from the shared budget.
-        round.arena_slice_limit = JoinSpillBudget::add(plan.arena_bytes, available) / round.max_workers;
+        round.arena_slice_limit = JoinSpillBudget::add(plan.arena_bytes, round.extra_growth) / round.max_workers;
     }
 
     round.scatter = std::make_unique<JoinPartitionedBuild::SharedBuild>(scatter_plan, state.stop, state.scatter_wakeup);
@@ -4098,7 +4097,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         auto & waiting = block.waiting;
         round.scatter->blocks.push_back({waiting.key_columns, waiting.join_masks, waiting.selector, waiting.stored->block_no});
     }
-    /// If the projected tables leave no room, advance the clauses together one block at a time.
+    /// If the projected tables leave no room, advance the clauses together by one block per worker.
     /// This lets `JoinGrowthBudget` see which tables grow together.
     round.scatter->blocks_per_step = multiple_clauses && room == 0 ? round.max_workers : round.blocks.size();
     round.scatter->startStep();
@@ -4124,7 +4123,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     LOG_TRACE(
         log,
         "{}Round of {} blocks for {} keys: {} cells per bucket{}, {} bytes {}, "
-        "{} workers of {}, {} bytes of output, up to {} blocks per batch",
+        "{} workers, {} bytes of output, up to {} blocks per batch",
         instance_log_id,
         round.blocks.size(),
         keys,
@@ -4133,7 +4132,6 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         plan.bytes(),
         checked ? "reserved" : "planned",
         round.max_workers,
-        requested_workers,
         scatter_plan.output_capacity,
         scatter_plan.max_blocks_per_batch);
     return true;

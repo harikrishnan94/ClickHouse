@@ -158,7 +158,6 @@ struct Plan
     [[nodiscard]] size_t fixedBytes(size_t workers, size_t retained_per_worker) const;
     [[nodiscard]] size_t minimumBytes() const;
     [[nodiscard]] size_t bytes() const;
-    void useSingleBlocks(size_t query_room);
     [[nodiscard]] size_t extendForBatching(size_t available, size_t cell_bytes);
 
     Layout layout;
@@ -168,7 +167,6 @@ struct Plan
     size_t output_capacity = 0;
     size_t largest_output_bytes = 0;
     size_t total_output_bytes = 0;
-    size_t largest_retained_bytes = 0;
     size_t retained_bytes_per_worker = 0;
     size_t total_retained_bytes = 0;
     size_t temporary_bytes_per_worker = 0;

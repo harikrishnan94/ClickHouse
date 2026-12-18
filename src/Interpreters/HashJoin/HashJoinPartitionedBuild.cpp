@@ -418,9 +418,10 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
     const size_t output = layout.maxOutputBytes(rows);
     largest_output_bytes = std::max(largest_output_bytes, output);
     total_output_bytes = JoinSpillBudget::add(total_output_bytes, output);
+    output_capacity = std::min(total_output_bytes, JoinSpillBudget::mul(worker_count, largest_output_bytes));
 
     const size_t retained = layout.retainedBytes(rows, source_rows);
-    largest_retained_bytes = std::max(largest_retained_bytes, retained);
+    retained_bytes_per_worker = std::max(retained_bytes_per_worker, retained);
     total_retained_bytes = JoinSpillBudget::add(total_retained_bytes, retained);
     temporary_bytes_per_worker = std::max(temporary_bytes_per_worker, layout.temporaryBytes(source_rows));
 }
@@ -439,26 +440,12 @@ size_t Plan::fixedBytes(size_t workers, size_t retained_per_worker) const
 
 size_t Plan::minimumBytes() const
 {
-    return JoinSpillBudget::add(fixedBytes(1, largest_retained_bytes), largest_output_bytes);
+    return JoinSpillBudget::add(fixedBytes(1, retained_bytes_per_worker), largest_output_bytes);
 }
 
 size_t Plan::bytes() const
 {
     return JoinSpillBudget::add(fixedBytes(worker_count, retained_bytes_per_worker), output_capacity);
-}
-
-void Plan::useSingleBlocks(size_t query_room)
-{
-    max_blocks_per_batch = 1;
-    retained_bytes_per_worker = largest_retained_bytes;
-    /// The query pays for the same one-block working set with or without a spill threshold.
-    /// Share output space before reducing the number of workers. A worker must fit a whole block.
-    size_t fixed = fixedBytes(worker_count, largest_retained_bytes);
-    while (worker_count > 1 && JoinSpillBudget::add(fixed, largest_output_bytes) > query_room)
-        fixed = fixedBytes(--worker_count, largest_retained_bytes);
-    const size_t available = query_room > fixed ? query_room - fixed : 0;
-    const size_t single_blocks = JoinSpillBudget::mul(worker_count, largest_output_bytes);
-    output_capacity = std::min({total_output_bytes, single_blocks, std::max(available, largest_output_bytes)});
 }
 
 size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
@@ -474,7 +461,7 @@ size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
     const auto retained = [&](size_t output)
     {
         const size_t rows = output / worker_count / layout.record_bytes;
-        return std::max(largest_retained_bytes, layout.retainedBytes(rows, rows));
+        return std::max(retained_bytes_per_worker, layout.retainedBytes(rows, rows));
     };
     const auto fits = [&](size_t output) { return fixedBytes(worker_count, retained(output)) <= limit - output; };
     if (!fits(upper))
