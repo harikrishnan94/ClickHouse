@@ -173,7 +173,6 @@ using JoinMapBucket = JoinBucket<HashMapTable<Args...>>;
 
 struct BuildResult
 {
-    bool is_inserted = false;
     bool all_values_unique = true;
     /// A bucket exceeded its fill limit or the worker could not reserve arena growth.
     bool capacity_limit_reached = false;
@@ -216,8 +215,8 @@ struct BuildResult
   * 1. Build hash table in memory from "right" table.
   * `MapsOne` stores one row per key. `MapsAll` stores every matching row.
   *
-  * Parallel workers scatter rows into two-level buckets. Only one worker writes each bucket at a time.
-  * A single worker inserts directly for fixed maps or when scatter buffers do not fit.
+  * Workers scatter whole blocks into partitions and take turns inserting them. Each partition has one writer at a time.
+  * A single-level table has one partition. A fixed table partitions its cells by cache line.
   *
   * 2. Process "left" table and join corresponding rows from "right" table by lookups in the map.
   * This is done in joinBlock methods.
@@ -1133,10 +1132,8 @@ private:
     /// their null maps into a new column of one byte per row. No stored column holds it, and the store of the block does not count it.
     /// The constructor keeps it in `merges_key_null_maps`.
     bool mergesKeyNullMaps(const Names & key_names_right) const;
-    /// If `inserted_by_partitions` has a value, workers have already inserted the rows.
-    /// Both paths record used flags and unmatched rows for `stream`. Replay a partial block in full after spill.
-    BlockState
-    insertStoredBlock(const WaitingBlock & waiting, size_t stream, BuildRound & round, std::optional<bool> inserted_by_partitions = {});
+    /// Record unmatched rows and used flags after all workers have finished with this block.
+    BlockState finishStoredBlock(const WaitingBlock & waiting, size_t stream, bool inserted, bool skipped_null_key);
     /// Whether the stored blocks must shrink, with `total_bytes_in_join` in the join.
     bool shouldShrinkStoredBlocks(size_t total_bytes_in_join) const;
     /// Sets `shrink_blocks`, and logs the start of the shrink if it was not set yet.
@@ -1225,17 +1222,17 @@ private:
     /// and fewer than half of the streams have finished their input. Takes no lock, so `maybeRunRepeatedRound` checks it
     /// before its claim and again under the exclusive lock of `DelayedBuild`.
     bool repeatedRoundDue() const;
-    /// Called by build stream `stream` after it stores a block, without the lock of `DelayedBuild`. Inserts the waiting blocks
+    /// Called after a stream stores a block, without the lock of `DelayedBuild`. Inserts the waiting blocks
     /// of every stream when a round is due, see `repeatedRoundDue`. If another stream runs a round, helps it instead, see
     /// `helpRepeatedRounds`. With `SpillCheck::RefuseIfNoRoom` the round checks a limited spill budget, see `openRound`.
-    void maybeRunRepeatedRound(size_t stream, SpillCheck spill_check);
-    /// Inserts the waiting blocks of every stream in a repeated round, as build stream `stream`, see `openRound` for `checked`.
+    void maybeRunRepeatedRound(SpillCheck spill_check);
+    /// Inserts the waiting blocks of every stream in a repeated round. See `openRound` for `checked`.
     /// With `publish`, the other streams help a round of several workers, see `helpRepeatedRounds`. Call under the exclusive
     /// lock of `DelayedBuild`, and with `publish` with `DelayedBuild::round_running` claimed.
-    void runRepeatedRound(size_t stream, bool checked, bool publish);
-    /// While a repeated round runs, inserts blocks of each published round once, as stream `stream`, and waits between them.
+    void runRepeatedRound(bool checked, bool publish);
+    /// While a repeated round runs, helps each published clause once and waits between clauses.
     /// Returns when no round runs. Call without the lock of `DelayedBuild`, which the stream that runs the round holds.
-    void helpRepeatedRounds(size_t stream);
+    void helpRepeatedRounds();
     /// Moves the waiting blocks of every build stream into a new round. Call under the exclusive lock of `DelayedBuild`.
     std::unique_ptr<BuildRound> takeWaitingBlocks();
     /// Moves the blocks of `round` from index `from` on back to the waiting blocks of their streams, in the order they came,
@@ -1246,10 +1243,8 @@ private:
     /// arena growth after insertion. Refusal sets `DelayedBuild::round_refused` before any insert.
     /// A planning exception returns the blocks to their streams.
     bool openRound(BuildRound & round, bool checked, bool refusal_frees_memory = true);
-    /// If the largest whole block cannot fit in the scatter workspace, one worker inserts directly.
-    /// On exception, that worker returns the untouched blocks to their streams.
-    void insertRoundBlocks(BuildRound & round, size_t stream);
-    void buildPartitions(BuildRound & round, size_t worker);
+    /// Each participating query thread scatters whole blocks and inserts into exclusively owned partitions.
+    void insertRoundBlocks(BuildRound & round);
     void finishPartitionedBlocks(BuildRound & round);
     /// Shrinks the kept blocks of this round and earlier rounds that still need it.
     void shrinkKeptBlocks(const BuildRound & round);

@@ -20,9 +20,6 @@ struct PartitionToInsert;
 
 using PartitionMask = UInt64;
 
-template <typename Map>
-constexpr bool supports_partitioned_build = Map::NUM_BUCKETS == NUM_HASH_TABLE_BUCKETS && !is_partitioned_fixed_table<Map>;
-
 /// Scattered string views borrow the input columns until all partitions finish inserting.
 struct InputBlock
 {
@@ -140,6 +137,7 @@ struct Buffer
 /// Keys and partition IDs outlive the histogram. Only one block at a time needs hashing scratch space.
 struct Layout
 {
+    size_t partition_count;
     size_t record_bytes;
     size_t saved_hash_bytes;
     size_t prepared_key_bytes;
@@ -159,12 +157,16 @@ struct Plan
     void addBlock(UInt32 block_no, size_t rows, size_t source_rows);
     [[nodiscard]] size_t referencedBlockCount() const { return track_referenced_blocks ? last_block_no - first_block_no + 1 : 0; }
     [[nodiscard]] size_t fixedBytes() const;
-    [[nodiscard]] size_t bytesToReserve(size_t available, size_t cell_bytes);
+    [[nodiscard]] size_t bytes() const { return JoinSpillBudget::add(fixedBytes(), output_capacity); }
+    void useSingleBlocks(size_t query_room);
+    [[nodiscard]] size_t extendForBatching(size_t available, size_t cell_bytes);
 
     Layout layout;
     size_t worker_count;
     size_t queue_lock_count;
     size_t block_count;
+    size_t max_blocks_per_batch = 1;
+    size_t output_capacity = 0;
     size_t largest_output_bytes = 0;
     size_t total_output_bytes = 0;
     size_t largest_retained_bytes = 0;
@@ -216,12 +218,13 @@ struct alignas(64) QueueLock
 
 struct SharedBuild
 {
-    SharedBuild(const Plan & plan, size_t reserved_bytes, const std::atomic<bool> & cancelled_, Wakeup & wakeup_);
+    SharedBuild(const Plan & plan, const std::atomic<bool> & cancelled_, Wakeup & wakeup_);
     ~SharedBuild();
 
     const Layout layout;
     const size_t queue_lock_count;
     const size_t worker_count;
+    const size_t max_blocks_per_batch;
     const size_t preferred_insert_rows;
     const size_t retained_bytes_per_worker;
     const size_t output_capacity;

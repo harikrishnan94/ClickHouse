@@ -404,7 +404,7 @@ size_t HashJoinTable::grownBucketCells(size_t keys) const
 }
 
 template <HashJoin::Type TYPE, typename Maps>
-void HashJoinTable::sketchKeysTyped(const InsertRows & rows, JoinKeySketch & sketch) const
+void HashJoinTable::sketchKeysTyped(const SketchRows & rows, JoinKeySketch & sketch) const
 {
     using Map = JoinMapOf<TYPE, Maps>;
     using KeyGetter = typename KeyGetterForType<TYPE, Map>::Type;
@@ -504,7 +504,7 @@ void HashJoinTable::sketchKeysTyped(const InsertRows & rows, JoinKeySketch & ske
     sketch.markChanged();
 }
 
-void HashJoinTable::sketchKeys(const InsertRows & rows, JoinKeySketch & sketch) const
+void HashJoinTable::sketchKeys(const SketchRows & rows, JoinKeySketch & sketch) const
 {
     std::visit(
         [&](const auto & maps_)

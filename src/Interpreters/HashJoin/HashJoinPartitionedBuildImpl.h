@@ -4,6 +4,7 @@
 #include <Interpreters/HashJoin/HashJoinPartitionedBuild.h>
 #include <Interpreters/HashJoin/PartitionInsertRing.h>
 #include <base/scope_guard.h>
+#include <Common/HashTable/BucketPartitionedTable.h>
 #include <Common/ProfileEvents.h>
 
 #include <algorithm>
@@ -15,11 +16,6 @@ namespace ProfileEvents
 {
 extern const Event JoinPackedStringKeysInline;
 extern const Event JoinPackedStringKeysHashed;
-}
-
-namespace DB::ErrorCodes
-{
-extern const int LOGICAL_ERROR;
 }
 
 namespace DB::JoinPartitionedBuild
@@ -53,9 +49,9 @@ void packRange(const ColumnRawPtrs & columns, const Sizes & sizes, size_t begin,
 
 constexpr UInt16 skip_partition = std::numeric_limits<UInt16>::max();
 
-template <bool asof, typename TwoLevelMap, typename KeyGetter, typename Key>
+template <bool asof, typename Table, typename KeyGetter, typename Key>
 void prepareAndCount(
-    const BuildTask & task, const TwoLevelMap & map, InputBlock & block, BlockKeys<KeyGetter, Key> & source, UInt32 * counts)
+    const BuildTask & task, const Table & map, InputBlock & block, BlockKeys<KeyGetter, Key> & source, UInt32 * counts)
 {
     const auto & selector = block.selector;
     const size_t rows = selector.size();
@@ -77,10 +73,11 @@ void prepareAndCount(
 
     const auto count = [&](size_t position, size_t row) ALWAYS_INLINE
     {
-        const size_t hash = map.hash(source.keyAt(row, arena));
+        const Key key = source.keyAt(row, arena);
+        const size_t hash = map.hash(key);
         if constexpr (std::is_same_v<Key, std::string_view>)
             source.hashes[position] = hash;
-        const auto partition = static_cast<UInt16>(TwoLevelMap::getBucketFromHash(hash));
+        const auto partition = static_cast<UInt16>(getBucketOfKey<Table>(key, hash));
         source.partitions[position] = partition;
         ++counts[partition];
     };
@@ -134,7 +131,7 @@ void prepareAndCount(
         if constexpr (PreparedKeyGetter<KeyGetter>)
         {
             auto getter = createJoinKeyGetter<KeyGetter, asof>(columns, sizes);
-            const auto * skip = getter.skipOrAllSelected(nullptr);
+            const auto * skip = getter.skipOrAllSelected(buildRowSkipData(null_map, mask, getter.skip_buffer));
             if (!selector.isContinuousRange())
                 skip = getter.skipUnlisted(selector.getIndexes().getData(), 0, mask.getSize(), skip);
             count_chunks([&](size_t begin, size_t end) { getter.buildKeys(begin, end, keys + begin, skip); });
@@ -167,7 +164,10 @@ void prepareAndCount(
     }
     else
     {
-        source.getter.emplace(createJoinKeyGetter<KeyGetter, asof>(columns, sizes));
+        if constexpr (requires { KeyGetter::forBuild(columns, sizes); })
+            source.getter.emplace(KeyGetter::forBuild(columns, sizes));
+        else
+            source.getter.emplace(createJoinKeyGetter<KeyGetter, asof>(columns, sizes, task.table.keyRange()));
         count_range(0, rows);
     }
 }
@@ -183,13 +183,14 @@ ALWAYS_INLINE inline void markBlockReferenced(UInt8 * flags, UInt32 index)
 struct InsertCounts
 {
     bool all_values_unique = true;
+    size_t inserted_keys = 0;
     size_t emplaced_keys = 0;
     size_t hashed_keys = 0;
 };
 
-template <HashJoin::Type type, typename Maps, Locator locator>
+template <HashJoin::Type type, typename Maps, Locator locator, typename Map>
 bool insertRows(
-    typename JoinMapOf<type, Maps>::Impl & map,
+    Map & map,
     const JoinGrowthStop & stop,
     const BuildTask & task,
     Arena & arena,
@@ -199,9 +200,8 @@ bool insertRows(
     bool use_ring,
     InsertCounts & counts)
 {
-    using TwoLevelMap = JoinMapOf<type, Maps>;
-    using Map = typename TwoLevelMap::Impl;
-    using Key = typename TwoLevelMap::key_type;
+    using Table = JoinMapOf<type, Maps>;
+    using Key = typename Table::key_type;
     using Mapped = typename Maps::MappedType;
     constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
     constexpr bool string_key = std::is_same_v<Key, std::string_view>;
@@ -216,7 +216,10 @@ bool insertRows(
     [[maybe_unused]] const auto * asof_settings = &task.settings;
     const auto store = [=](size_t i, typename Map::LookupResult cell, bool inserted) ALWAYS_INLINE
     {
-        if constexpr (type == HashJoin::Type::two_level_key_packed_string)
+        /// Fixed maps have no size counter. Walking their cells would race with other writers.
+        if constexpr (is_partitioned_fixed_table<Map>)
+            counted->inserted_keys += inserted;
+        if constexpr (type == HashJoin::Type::two_level_key_packed_string || type == HashJoin::Type::key_packed_string)
         {
             ++counted->emplaced_keys;
             counted->hashed_keys += (key_at(i).items[1] & PackedStringJoinKey::hashed_flag) != 0;
@@ -269,7 +272,7 @@ bool insertRows(
         {
             if constexpr (string_key)
                 map.prefetchByHash(record_at(i).hash);
-            else
+            else if constexpr (!is_partitioned_fixed_table<Map>)
                 map.prefetchByHash(map.hash(key_at(i)));
         });
     const bool refuses = stop.growth_disabled;
@@ -294,7 +297,7 @@ bool insertRows(
     };
 
     size_t position = 0;
-    if constexpr (!asof && !string_key)
+    if constexpr (!asof && !string_key && !is_partitioned_fixed_table<Map> && Table::NUM_BUCKETS > 1)
         if (use_ring && !insertWithRing(map, position, rows, key_at, store, emplace_row))
             return false;
     for (; position < rows; ++position)
@@ -306,28 +309,26 @@ bool insertRows(
 template <HashJoin::Type type, typename Maps, Locator locator>
 struct BatchOperations final : BuildWorker::Operations
 {
-    using TwoLevelMap = JoinMapOf<type, Maps>;
-    using Map = typename TwoLevelMap::Impl;
-    using Key = typename TwoLevelMap::key_type;
+    using Table = JoinMapOf<type, Maps>;
+    using Key = typename Table::key_type;
     static constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
     using Record = KeyAndRowRef<Key, asof, locator>;
 
     BuildTask & task;
-    TwoLevelMap & table;
+    Table & table;
     const size_t prefetch_threshold;
     Arena & arena = task.table.arena(task.worker);
     const size_t arena_before = arena.allocatedBytes();
-    size_t inserted_keys = 0;
     InsertCounts counts{};
 
-    BatchOperations(BuildTask & task_, TwoLevelMap & table_, size_t prefetch_threshold_)
+    BatchOperations(BuildTask & task_, Table & table_, size_t prefetch_threshold_)
         : task(task_), table(table_), prefetch_threshold(prefetch_threshold_)
     {
     }
 
     void scatter(BuildWorker & worker, InputBatch & batch) override
     {
-        using KeyGetter = typename KeyGetterForType<type, TwoLevelMap>::Type;
+        using KeyGetter = typename KeyGetterForType<type, Table>::Type;
         using Source = BlockKeys<KeyGetter, Key>;
         VectorWithMemoryTracking<Source> sources(batch.blocks.size());
         PODArray<UInt16> partition_ids(batch.rows);
@@ -339,7 +340,7 @@ struct BatchOperations final : BuildWorker::Operations
             prepared_keys.resize_exact(batch.source_rows);
 
         auto * partition_counts = worker.rows_per_partition.data();
-        std::fill_n(partition_counts, NUM_HASH_TABLE_BUCKETS, 0);
+        std::fill_n(partition_counts, Table::NUM_BUCKETS, 0);
 
         /// When `ASOF` skips null timestamps, keys use source rows and partition IDs use selector positions.
         size_t selected = 0;
@@ -397,45 +398,57 @@ struct BatchOperations final : BuildWorker::Operations
         worker.publishDestinations();
     }
 
-    /// Zero means the worker could not reserve space for even the first row.
+    /// Reserve arena growth for a prefix of the buffer. A single row may exceed the slice
+    /// limit, but still needs a reservation. Zero tells the caller to spill the whole round.
     size_t reserveRows(const char * data, size_t rows) const
     {
-        if constexpr (Record::string_key || std::is_same_v<Maps, HashJoin::MapsAll>)
+        constexpr bool stores_lists = std::is_same_v<Maps, HashJoin::MapsAll>;
+        if constexpr (!Record::string_key && !stores_lists)
+            return rows;
+        if (!task.settings.check_spill_budget)
+            return rows;
+
+        constexpr size_t node_bytes = stores_lists ? sizeof(RowRefList::Batch) + alignof(RowRefList::Batch) : 0;
+        constexpr size_t allocations_per_row = stores_lists && Record::string_key ? 2 : 1;
+        while (rows)
         {
-            if (task.settings.check_spill_budget)
-            {
-                const auto key_size = [&](size_t i) -> std::optional<size_t>
-                {
-                    if constexpr (Record::string_key)
-                        return Record::read(data + i * Record::bytes).key.size();
-                    return 0;
-                };
-                return reserveJoinArenaRows<Maps, Record::string_key>(
-                    arena,
-                    arena_before,
-                    rows,
-                    task.arena_slice_limit,
-                    /*filtered=*/false,
-                    key_size,
-                    [&](size_t bytes) { return task.reserveArena(bytes); });
-            }
+            size_t bytes = rows * node_bytes;
+            if constexpr (Record::string_key)
+                for (size_t i = 0; i < rows; ++i)
+                    bytes = JoinSpillBudget::add(bytes, Record::read(data + i * Record::bytes).key.size());
+            const size_t growth = arena.estimateGrowthMemory(rows * allocations_per_row, bytes);
+            if ((growth <= task.arena_slice_limit || rows == 1)
+                && task.reserveArena(JoinSpillBudget::add(arena.allocatedBytes() - arena_before, growth)))
+                return rows;
+            rows /= 2;
         }
-        return rows;
+        return 0;
     }
 
     bool insert(const InsertBatch & batch) override
     {
         task.checkBeforeInsert();
         const size_t partition = batch.partition;
-        Map & map = table.impls[partition];
+        auto & map = [&]() -> auto &
+        {
+            if constexpr (is_partitioned_fixed_table<Table>)
+                return table;
+            else
+                return table.impls[partition];
+        }();
         /// Charge the initial resize and later growth, even on a refusal or exception.
         const size_t old_bytes = map.getBufferSizeInBytes();
         SCOPE_EXIT({ task.addBytes(map.getBufferSizeInBytes() - old_bytes, /*buffers=*/true); });
         const JoinGrowthStop & stop = task.table.prepareBucket(map, partition);
         if (stop.growth_refused)
             return false;
-        const size_t keys_before = map.size();
-        SCOPE_EXIT({ inserted_keys += map.size() - keys_before; });
+        size_t keys_before = 0;
+        if constexpr (!is_partitioned_fixed_table<Table>)
+            keys_before = map.size();
+        SCOPE_EXIT({
+            if constexpr (!is_partitioned_fixed_table<Table>)
+                counts.inserted_keys += map.size() - keys_before;
+        });
 
         const bool prefetch = task.settings.enable_software_prefetch && map.getBufferSizeInBytes() > prefetch_threshold;
         const bool use_ring = prefetch && batch.rows >= insert_ring_min_rows;
@@ -468,12 +481,9 @@ BuildResult BuildTask::run()
     return table.dispatchType(
         [&]<HashJoin::Type type>() -> BuildResult
         {
-            if constexpr (!supports_partitioned_build<JoinMapOf<type, Maps>>)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot build partitions for a single join map");
-            else
-                return withLocator<Maps>(
-                    settings.must_keep_right_blocks,
-                    [&]<Locator locator>() { return runTyped<type, Maps, locator>(); });
+            return withLocator<Maps>(
+                settings.must_keep_right_blocks,
+                [&]<Locator locator>() { return runTyped<type, Maps, locator>(); });
         });
 }
 
@@ -486,20 +496,20 @@ BuildResult BuildTask::runTyped()
     BuildWorker build_worker(build, worker);
 
     /// Estimate a worker's cache footprint from this bucket's size and its share of the buckets.
-    const size_t partitions_per_worker = (NUM_HASH_TABLE_BUCKETS + build.worker_count - 1) / build.worker_count;
+    const size_t partitions_per_worker = (build.layout.partition_count + build.worker_count - 1) / build.worker_count;
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
     Operations operations(*this, map, prefetch_threshold);
 
     /// A worker reuses its arena reservation across all batches of this clause.
     SCOPE_EXIT({
-        if (operations.inserted_keys)
-            table.num_keys.fetch_add(operations.inserted_keys, std::memory_order_relaxed);
+        if (operations.counts.inserted_keys)
+            table.num_keys.fetch_add(operations.counts.inserted_keys, std::memory_order_relaxed);
         addBytes(operations.arena.allocatedBytes() - operations.arena_before, /*buffers=*/false);
     });
 
     auto result = build_worker.run(*this, operations);
     const auto & counts = operations.counts;
-    if constexpr (type == HashJoin::Type::two_level_key_packed_string)
+    if constexpr (type == HashJoin::Type::two_level_key_packed_string || type == HashJoin::Type::key_packed_string)
     {
         ProfileEvents::increment(ProfileEvents::JoinPackedStringKeysInline, counts.emplaced_keys - counts.hashed_keys);
         ProfileEvents::increment(ProfileEvents::JoinPackedStringKeysHashed, counts.hashed_keys);

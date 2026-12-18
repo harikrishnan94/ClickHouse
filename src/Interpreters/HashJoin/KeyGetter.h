@@ -41,9 +41,7 @@ constexpr bool use_offset = true;
 template <typename BaseMethod, typename Mapped>
 struct LowCardinalityKeyGetterForJoin
 {
-    using MappedNonConst = std::remove_const_t<Mapped>;
     static constexpr bool has_mapped = !std::is_same_v<Mapped, void>;
-    using EmplaceResult = typename BaseMethod::EmplaceResult;
     using FindResult = typename BaseMethod::FindResult;
 
     /// Resolving a key needs a dictionary-index lookup; do not advertise it as cheap, which keeps
@@ -74,7 +72,8 @@ struct LowCardinalityKeyGetterForJoin
         return column;
     }
 
-    LowCardinalityKeyGetterForJoin(const ColumnRawPtrs & key_columns, const Sizes & key_sizes, const ColumnsHashing::HashMethodContextPtr &)
+    LowCardinalityKeyGetterForJoin(
+        const ColumnRawPtrs & key_columns, const Sizes & key_sizes, const ColumnsHashing::HashMethodContextPtr &, bool cache_lookups = true)
         : base({getBaseColumn(key_columns[0])}, key_sizes, nullptr)
     {
         /// The build/right key is always LowCardinality (that is why this map was chosen), but the
@@ -86,12 +85,15 @@ struct LowCardinalityKeyGetterForJoin
         if (!low_cardinality_column)
             return;
 
-        const auto & dictionary = low_cardinality_column->getDictionary();
-        dictionary_holder = low_cardinality_column->getDictionaryPtr();
-        saved_hash = dictionary.tryGetSavedHash();
         size_of_index_type = low_cardinality_column->getSizeOfIndexType();
         positions = low_cardinality_column->getIndexesPtr().get();
 
+        if (!cache_lookups)
+            return;
+
+        const auto & dictionary = low_cardinality_column->getDictionary();
+        dictionary_holder = low_cardinality_column->getDictionaryPtr();
+        saved_hash = dictionary.tryGetSavedHash();
         const size_t dictionary_size = dictionary.getNestedNotNullableColumn()->size();
         visit_cache.assign(dictionary_size, static_cast<UInt8>(0));
         mapped_cache.assign(dictionary_size, static_cast<Mapped *>(nullptr));
@@ -118,37 +120,10 @@ struct LowCardinalityKeyGetterForJoin
         return base.getKeyHolder(isLowCardinality() ? getIndexAt(row) : row, pool);
     }
 
-    /// Build side: every row must be inserted/appended into the real hash-table cell, so there is no
-    /// per-dictionary-index deduplication here (the mapped RowRefList lives in the cell, not behind a
-    /// stable pointer as in aggregation). The dictionary speedup is realized on the probe side only.
-    template <typename Data>
-    ALWAYS_INLINE EmplaceResult emplaceKey(Data & data, size_t row_, Arena & pool)
+    /// Scatter only reads the dictionary. It never looks up a key in the probe cache.
+    static LowCardinalityKeyGetterForJoin forBuild(const ColumnRawPtrs & columns, const Sizes & sizes)
     {
-        /// A plain key (no dictionary) is handled directly by the base method. The build side is
-        /// always LowCardinality, so this branch is only reached when a plain key reaches a build.
-        if (!isLowCardinality())
-            return base.emplaceKey(data, row_, pool);
-
-        const size_t row = getIndexAt(row_);
-
-        auto key_holder = base.getKeyHolder(row, pool);
-
-        typename Data::LookupResult it;
-        bool inserted = false;
-        if (row < saved_hash.size())
-            data.emplace(key_holder, it, inserted, saved_hash[row]);
-        else
-            data.emplace(key_holder, it, inserted);
-
-        if constexpr (has_mapped)
-        {
-            auto & mapped = it->getMapped();
-            if (inserted)
-                new (&mapped) MappedNonConst();
-            return EmplaceResult(mapped, mapped, inserted);
-        }
-        else
-            return EmplaceResult(inserted);
+        return LowCardinalityKeyGetterForJoin(columns, sizes, nullptr, /*cache_lookups=*/false);
     }
 
     template <typename Data>
@@ -412,19 +387,12 @@ struct HashMethodPackedStringJoinKey : public ColumnsHashing::columns_hashing_im
                                            use_offset>,
                                        public PreparedJoinKeys<HashMethodPackedStringJoinKey<Value, Mapped>>
 {
-    using Base = ColumnsHashing::columns_hashing_impl::
-        HashMethodBase<HashMethodPackedStringJoinKey<Value, Mapped>, Value, Mapped, false, use_offset>;
-
     /// Hashing a long string is not cheap, but `true` lets the join loops prefetch: after `prepareRange` or
     /// `prepareAscendingRows`, they build each key once.
     static constexpr bool has_cheap_key_calculation = true;
 
     const IColumn::Offset * offsets;
     const UInt8 * chars;
-
-    /// The number of `emplaceKey` calls, and how many of their keys are hashed.
-    size_t emplaced_keys = 0;
-    size_t hashed_keys = 0;
 
     HashMethodPackedStringJoinKey(const ColumnRawPtrs & key_columns, const Sizes &, const ColumnsHashing::HashMethodContextPtr &)
         : HashMethodPackedStringJoinKey(assert_cast<const ColumnString &>(*key_columns[0]))
@@ -447,15 +415,6 @@ struct HashMethodPackedStringJoinKey : public ColumnsHashing::columns_hashing_im
     void buildKeys(size_t begin, size_t end, UInt128 * keys, const UInt8 * skip) const
     {
         PackedStringJoinKey::buildRange(reinterpret_cast<const char *>(chars), offsets, begin, end, keys, skip);
-    }
-
-    template <typename Data>
-    ALWAYS_INLINE typename Base::EmplaceResult emplaceKey(Data & data, size_t row, Arena & pool)
-    {
-        auto result = Base::emplaceKey(data, row, pool);
-        ++emplaced_keys;
-        hashed_keys += (result.getKey().items[1] & PackedStringJoinKey::hashed_flag) != 0;
-        return result;
     }
 };
 

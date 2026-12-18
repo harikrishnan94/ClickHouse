@@ -43,16 +43,9 @@ struct PartitionToInsert
 
 BuildResult BuildWorker::run(const BuildTask & task, Operations & operations)
 {
-    size_t blocks_scattered = 0;
     for (;;)
     {
         auto input = claimInputBatch();
-        if (!input)
-        {
-            if (build.stopped())
-                return {};
-            build.finishScattering(blocks_scattered);
-        }
 
         /// Insert while waiting for space, then drain what other workers publish after we run out of blocks.
         while (!input || !build.tryReserveOutput(input->reserved_output_bytes))
@@ -81,7 +74,7 @@ BuildResult BuildWorker::run(const BuildTask & task, Operations & operations)
         if (build.stopped())
             return {};
         operations.scatter(*this, *input);
-        blocks_scattered += input->blocks.size();
+        build.finishScattering(input->blocks.size());
     }
 }
 
@@ -89,14 +82,13 @@ std::optional<InputBatch> BuildWorker::claimInputBatch()
 {
     const auto & layout = build.layout;
     const size_t per_worker_bytes = build.output_capacity / build.worker_count;
-    const size_t max_blocks = std::max<size_t>(1, build.blocks.size() / build.worker_count);
     size_t first = build.next_block.load(std::memory_order_relaxed);
     while (first < build.blocks.size() && !build.stopped())
     {
         InputBatch batch;
         size_t retained_bytes = 0;
         size_t end = first;
-        while (end < build.blocks.size() && end - first < max_blocks)
+        while (end < build.blocks.size() && end - first < build.max_blocks_per_batch)
         {
             const auto & block = build.blocks[end];
             const size_t rows = block.selector.size();
@@ -127,7 +119,7 @@ std::optional<InputBatch> BuildWorker::claimInputBatch()
 
 void BuildWorker::allocateDestinations(InputBatch & batch)
 {
-    for (size_t partition = 0; partition < NUM_HASH_TABLE_BUCKETS; ++partition)
+    for (size_t partition = 0; partition < build.layout.partition_count; ++partition)
     {
         const UInt32 rows = rows_per_partition[partition];
         if (!rows)
@@ -435,28 +427,24 @@ Layout layoutOf(const HashJoinTable & table, size_t key_columns, bool keep_block
                 [&]<HashJoin::Type type>() -> Layout
                 {
                     using Map = JoinMapOf<type, Maps>;
-                    if constexpr (!supports_partitioned_build<Map>)
-                        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot scatter a join key without partitions");
-                    else
-                    {
-                        using Key = typename Map::key_type;
-                        const size_t record_bytes = withLocator<Maps>(
-                            keep_blocks,
-                            []<Locator locator>()
-                            {
-                                using Record = KeyAndRowRef<Key, std::is_same_v<Maps, HashJoin::MapsAsof>, locator>;
-                                return Record::bytes;
-                            });
-                        using KeyGetter = typename KeyGetterForType<type, Map>::Type;
-                        using Source = BlockKeys<KeyGetter, Key>;
-                        return {
-                            .record_bytes = record_bytes,
-                            .saved_hash_bytes = std::is_same_v<Key, std::string_view> ? sizeof(size_t) : 0,
-                            .prepared_key_bytes = Source::prepared ? sizeof(Key) : 0,
-                            .key_columns = key_columns,
-                            .block_bytes = sizeof(Source),
-                            .needs_skip_map = PreparedKeyGetter<KeyGetter>};
-                    }
+                    using Key = typename Map::key_type;
+                    const size_t record_bytes = withLocator<Maps>(
+                        keep_blocks,
+                        []<Locator locator>()
+                        {
+                            using Record = KeyAndRowRef<Key, std::is_same_v<Maps, HashJoin::MapsAsof>, locator>;
+                            return Record::bytes;
+                        });
+                    using KeyGetter = typename KeyGetterForType<type, Map>::Type;
+                    using Source = BlockKeys<KeyGetter, Key>;
+                    return {
+                        .partition_count = Map::NUM_BUCKETS,
+                        .record_bytes = record_bytes,
+                        .saved_hash_bytes = std::is_same_v<Key, std::string_view> ? sizeof(size_t) : 0,
+                        .prepared_key_bytes = Source::prepared ? sizeof(Key) : 0,
+                        .key_columns = key_columns,
+                        .block_bytes = sizeof(Source),
+                        .needs_skip_map = PreparedKeyGetter<KeyGetter>};
                 });
         });
 }
@@ -483,13 +471,13 @@ size_t Layout::bufferBytes(size_t rows) const
 
 size_t Layout::maxOutputBytes(size_t rows) const
 {
-    return rows * record_bytes + std::min(rows, NUM_HASH_TABLE_BUCKETS) * sizeof(Buffer);
+    return rows * record_bytes + std::min(rows, partition_count) * sizeof(Buffer);
 }
 
 Plan::Plan(const HashJoinTable & table, size_t workers, size_t block_count_, size_t key_columns, bool keep_blocks)
     : layout(layoutOf(table, key_columns, keep_blocks))
-    , worker_count(workers)
-    , queue_lock_count(std::max(workers, (NUM_HASH_TABLE_BUCKETS + 63) / 64))
+    , worker_count(std::min(workers, layout.partition_count))
+    , queue_lock_count(std::max(worker_count, (layout.partition_count + 63) / 64))
     , block_count(block_count_)
     , track_referenced_blocks(table.holds<HashJoin::MapsOne>() || table.holds<HashJoin::MapsSet>())
 {
@@ -512,8 +500,8 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
 size_t Plan::fixedBytes() const
 {
     const size_t per_partition = sizeof(UInt32) + sizeof(char *) + sizeof(Buffer *);
-    const size_t per_worker = NUM_HASH_TABLE_BUCKETS * per_partition + queue_lock_count * sizeof(PartitionMask);
-    const size_t queues = NUM_HASH_TABLE_BUCKETS * sizeof(PartitionQueue) + queue_lock_count * (sizeof(QueueLock) + sizeof(std::atomic<unsigned>));
+    const size_t per_worker = layout.partition_count * per_partition + queue_lock_count * sizeof(PartitionMask);
+    const size_t queues = layout.partition_count * sizeof(PartitionQueue) + queue_lock_count * (sizeof(QueueLock) + sizeof(std::atomic<unsigned>));
     const size_t marks = referencedBlockCount() * sizeof(UInt8);
     const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks + queues + worker_count * per_worker;
     const size_t retained = std::min(total_retained_bytes, JoinSpillBudget::mul(worker_count, retained_bytes_per_worker));
@@ -521,49 +509,67 @@ size_t Plan::fixedBytes() const
     return JoinSpillBudget::add(metadata, scratch);
 }
 
-size_t Plan::bytesToReserve(size_t available, size_t cell_bytes)
+void Plan::useSingleBlocks(size_t query_room)
 {
-    const size_t target = std::max({
-        worker_count * NUM_HASH_TABLE_BUCKETS * scatter_bytes_per_partition,
-        JoinSpillBudget::mul(worker_count, largest_output_bytes),
-        cell_bytes / 5});
-    const auto scratchFor = [&](size_t output)
+    max_blocks_per_batch = 1;
+    retained_bytes_per_worker = largest_retained_bytes;
+    /// The query pays for the same one-block working set with or without a spill threshold.
+    /// Share output space before reducing the number of workers. A worker must fit a whole block.
+    while (worker_count > 1 && JoinSpillBudget::add(fixedBytes(), largest_output_bytes) > query_room)
     {
-        const size_t rows = output / worker_count / layout.record_bytes;
-        retained_bytes_per_worker = std::max(largest_retained_bytes, layout.retainedBytes(rows, rows));
-        return fixedBytes();
-    };
-
-    size_t output = std::min({target, total_output_bytes, available});
-    if (!output || output < largest_output_bytes)
-        return 0;
-
-    if (scratchFor(output) > available - output)
-    {
-        /// Keep a whole block per worker in scratch even when workers must share a single output block.
-        size_t lower = largest_output_bytes;
-        if (scratchFor(lower) > available - lower)
-            return 0;
-        while (lower < output)
-        {
-            const size_t mid = lower + (output - lower) / 2 + 1;
-            if (scratchFor(mid) <= available - mid)
-                lower = mid;
-            else
-                output = mid - 1;
-        }
+        --worker_count;
+        queue_lock_count = std::max(worker_count, (layout.partition_count + 63) / 64);
     }
-    return scratchFor(output) + output;
+    const size_t fixed = fixedBytes();
+    const size_t available = query_room > fixed ? query_room - fixed : 0;
+    const size_t single_blocks = JoinSpillBudget::mul(worker_count, largest_output_bytes);
+    output_capacity = std::min({total_output_bytes, single_blocks, std::max(available, largest_output_bytes)});
 }
 
-SharedBuild::SharedBuild(const Plan & plan, size_t reserved_bytes, const std::atomic<bool> & cancelled_, Wakeup & wakeup_)
+size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
+{
+    const size_t target = std::max(worker_count * layout.partition_count * scatter_bytes_per_partition, cell_bytes / 5);
+    const size_t minimum = bytes();
+    const size_t limit = JoinSpillBudget::add(minimum, available);
+    size_t upper = std::min({total_output_bytes, target, limit});
+    if (!available || upper <= output_capacity || block_count / worker_count < 2)
+        return 0;
+
+    /// Keys and routing information stay live for a whole batch. Charge their growth along with the extra output.
+    const auto retained = [&](size_t output)
+    {
+        const size_t rows = output / worker_count / layout.record_bytes;
+        return std::max(largest_retained_bytes, layout.retainedBytes(rows, rows));
+    };
+    const size_t initial_output = output_capacity;
+    while (output_capacity < upper)
+    {
+        const size_t mid = output_capacity + (upper - output_capacity) / 2 + 1;
+        retained_bytes_per_worker = retained(mid);
+        if (fixedBytes() <= limit - mid)
+            output_capacity = mid;
+        else
+            upper = mid - 1;
+    }
+    if (output_capacity > initial_output)
+    {
+        retained_bytes_per_worker = retained(output_capacity);
+        max_blocks_per_batch = block_count / worker_count;
+    }
+    else
+        retained_bytes_per_worker = largest_retained_bytes;
+    return bytes() - minimum;
+}
+
+SharedBuild::SharedBuild(const Plan & plan, const std::atomic<bool> & cancelled_, Wakeup & wakeup_)
     : layout(plan.layout)
     , queue_lock_count(plan.queue_lock_count)
     , worker_count(plan.worker_count)
+    , max_blocks_per_batch(plan.max_blocks_per_batch)
     , preferred_insert_rows((preferred_insert_bytes + layout.record_bytes - 1) / layout.record_bytes)
     , retained_bytes_per_worker(plan.retained_bytes_per_worker)
-    , output_capacity(reserved_bytes - plan.fixedBytes())
-    , queues(NUM_HASH_TABLE_BUCKETS)
+    , output_capacity(plan.output_capacity)
+    , queues(layout.partition_count)
     , queue_locks(queue_lock_count)
     , queue_status(queue_lock_count)
     , first_block_no(plan.first_block_no)
@@ -587,9 +593,9 @@ BuildWorker::BuildWorker(SharedBuild & build_, size_t worker_index_)
     : build(build_)
     , worker_index(worker_index_)
     , start_search_at(worker_index)
-    , rows_per_partition(NUM_HASH_TABLE_BUCKETS)
-    , cursors(NUM_HASH_TABLE_BUCKETS)
-    , destinations(NUM_HASH_TABLE_BUCKETS)
+    , rows_per_partition(build.layout.partition_count)
+    , cursors(build.layout.partition_count)
+    , destinations(build.layout.partition_count)
     , destination_masks(build.queue_lock_count)
 {
 }

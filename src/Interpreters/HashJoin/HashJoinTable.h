@@ -49,39 +49,6 @@ constexpr bool copiesKeysToArena(HashJoin::Type type)
     }
 }
 
-/// `key_size` returns no value for a skipped row. Reserve cumulative growth since `arena_before`.
-/// A single row may exceed `slice_limit` but still needs a reservation.
-template <typename Maps, bool copies_keys, typename KeySize, typename Reserve>
-size_t reserveJoinArenaRows(
-    const Arena & arena, size_t arena_before, size_t rows, size_t slice_limit, bool filtered, KeySize && key_size, Reserve && reserve)
-{
-    constexpr bool stores_lists = std::is_same_v<Maps, HashJoin::MapsAll>;
-    constexpr size_t node_bytes = stores_lists ? sizeof(RowRefList::Batch) + alignof(RowRefList::Batch) : 0;
-    static_assert(stores_lists || copies_keys);
-
-    while (rows)
-    {
-        size_t inserted = rows;
-        size_t bytes = 0;
-        if (copies_keys || filtered)
-        {
-            for (size_t i = 0; i < rows; ++i)
-            {
-                if (const auto size = key_size(i))
-                    bytes = JoinSpillBudget::add(bytes, *size);
-                else
-                    --inserted;
-            }
-        }
-        bytes = JoinSpillBudget::add(bytes, inserted * node_bytes);
-        const size_t growth = arena.estimateGrowthMemory(inserted * (stores_lists && copies_keys ? 2 : 1), bytes);
-        if ((growth <= slice_limit || rows == 1) && reserve(JoinSpillBudget::add(arena.allocatedBytes() - arena_before, growth)))
-            return rows;
-        rows /= 2;
-    }
-    return 0;
-}
-
 /// Check if the hash table type supports the prefetch interface.
 template <typename Map, typename KeyHolder>
 concept HasPrefetchMemberFunc = requires
@@ -270,17 +237,16 @@ public:
     /// Moves out the arenas that hold memory. They are freed when the caller drops the result.
     std::vector<std::unique_ptr<Arena>> releaseArenas();
 
-    /// The rows of a stored block to insert.
-    struct InsertRows
+    /// Rows of a stored block to include in the key sketch.
+    struct SketchRows
     {
         const ColumnRawPtrs & key_columns;
         const ScatteredBlock::Selector & selector;
-        UInt32 stored_block_no;
         std::optional<NullMapView> null_map;
         const JoinCommon::JoinMask & join_mask;
     };
 
-    /// What `insert` reads from the join.
+    /// Settings shared by the workers inserting a clause.
     struct InsertSettings
     {
         bool any_take_last_row;
@@ -290,17 +256,6 @@ public:
         std::optional<TypeIndex> asof_type;
         ASOFJoinInequality asof_inequality;
     };
-
-    /// Insert in selector order with exclusive access to the table and arena zero.
-    /// Even on exception, `add_bytes` reports buffer growth including initial sizing with `true` and arena growth with `false`.
-    /// Checked rounds reserve cumulative arena growth through `reserve_arena`. If one row cannot fit, stop before it.
-    /// A bucket that refuses growth keeps the row that crossed its fill limit. Both stops set `BuildResult::capacity_limit_reached`.
-    template <typename Maps>
-    BuildResult insert(
-        const InsertSettings & settings,
-        const InsertRows & rows,
-        absl::FunctionRef<void(size_t, bool)> add_bytes,
-        absl::FunctionRef<bool(size_t)> reserve_arena);
 
     /// Each bucket's first writer allocates `cells`. A zero reservation allows unrestricted growth.
     void setRoundBucketSize(size_t cells, bool robin_hood, size_t reserved_cells)
@@ -316,10 +271,13 @@ public:
     const JoinGrowthStop & prepareBucket(Bucket & bucket, size_t index)
     {
         auto & state = bucket_states[index];
-        if (!state.prepared)
+        if constexpr (!is_partitioned_fixed_table<Bucket>)
         {
-            sizeBucket(bucket, state.stop);
-            state.prepared = true;
+            if (!state.prepared)
+            {
+                sizeBucket(bucket, state.stop);
+                state.prepared = true;
+            }
         }
         return state.stop;
     }
@@ -353,9 +311,9 @@ public:
     /// Cells reached by growing from `min_round_keys`. Zero if the bucket ends in Robin Hood mode.
     size_t grownBucketCells(size_t keys) const;
 
-    /// Adds to `sketch` the keys of the rows that `insert` takes, skipping those with a `NULL` key or filtered out by the
+    /// Adds to `sketch` the keys to insert, skipping rows with a `NULL` key or filtered out by the
     /// `ON` mask. The sketch belongs to the caller's build stream.
-    void sketchKeys(const InsertRows & rows, JoinKeySketch & sketch) const;
+    void sketchKeys(const SketchRows & rows, JoinKeySketch & sketch) const;
 
     /// Scans for the non-joined rows of a join with a used flag per cell. Walks the buckets `b` with `b % num_shares == share`
     /// from `cursor`. Appends to `words` the refs of the cells whose flag is unset, and stops once `max_rows` rows are appended.
@@ -403,7 +361,7 @@ public:
         dispatchType([&]<Type TYPE>() { typedMap<TYPE, Maps>(*this).forEachMapped(std::forward<F>(f)); });
     }
 
-    /// Computes bucket cell ranges and prefix sums, direct-addressed min/max bounds, and AMAC support. Call after the last `insert`.
+    /// Computes bucket cell ranges and prefix sums, direct-addressed min/max bounds, and AMAC support. Call after the last build round.
     void freezeForProbing();
     /// Refresh the cell pointers, offsets and probing modes for known-key lookups after a round, while no insert runs.
     void computeBucketPrefixes();
@@ -489,15 +447,6 @@ private:
     }
 
     [[noreturn]] static void throwKeysNotRecoverable(Type type);
-
-    /// Does `insert` for the key type `TYPE`, which must be `type()`. Keys and row lists go to `arena`.
-    template <Type TYPE, typename Maps>
-    BuildResult insertTyped(
-        const InsertSettings & settings,
-        const InsertRows & rows,
-        Arena & arena,
-        absl::FunctionRef<void(size_t, bool)> add_bytes,
-        absl::FunctionRef<bool(size_t)> reserve_arena);
 
     template <typename Bucket>
     void sizeBucket(Bucket & bucket, JoinGrowthStop & stop)
@@ -613,7 +562,7 @@ private:
     bool tryConvertToFixedHashMapImpl(Maps & maps_);
 
     template <Type TYPE, typename Maps>
-    void sketchKeysTyped(const InsertRows & rows, JoinKeySketch & sketch) const;
+    void sketchKeysTyped(const SketchRows & rows, JoinKeySketch & sketch) const;
 
     Type key_type;
     JoinKeyRange key_range;
