@@ -424,21 +424,20 @@ struct BatchOperations final : BuildWorker::Operations
         return 0;
     }
 
-    bool insert(const InsertBatch & batch) override
+    bool insert(const PartitionToInsert & partition) override
     {
         task.checkBeforeInsert();
-        const size_t partition = batch.partition;
         auto & map = [&]() -> auto &
         {
             if constexpr (is_partitioned_fixed_table<Table>)
                 return table;
             else
-                return table.impls[partition];
+                return table.impls[partition.index];
         }();
         /// Charge the initial resize and later growth, even on a refusal or exception.
         const size_t old_bytes = map.getBufferSizeInBytes();
         SCOPE_EXIT({ task.addBytes(map.getBufferSizeInBytes() - old_bytes, /*buffers=*/true); });
-        const JoinGrowthStop & stop = task.table.prepareBucket(map, partition);
+        const JoinGrowthStop & stop = task.table.prepareBucket(map, partition.index);
         if (stop.growth_refused)
             return false;
         size_t keys_before = 0;
@@ -450,8 +449,8 @@ struct BatchOperations final : BuildWorker::Operations
         });
 
         const bool prefetch = task.settings.enable_software_prefetch && map.getBufferSizeInBytes() > prefetch_threshold;
-        const bool use_ring = prefetch && batch.rows >= insert_ring_min_rows;
-        for (Buffer * buffer = batch.first; buffer != batch.past_last; buffer = buffer->next)
+        const bool use_ring = prefetch && partition.rows >= insert_ring_min_rows;
+        for (Buffer * buffer = partition.first; buffer; buffer = buffer->next)
         {
             size_t limit = max_insert_rows;
             for (size_t begin = 0; begin < buffer->row_count;)

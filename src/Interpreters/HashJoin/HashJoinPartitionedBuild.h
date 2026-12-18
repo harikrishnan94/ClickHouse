@@ -16,7 +16,7 @@ namespace DB::JoinPartitionedBuild
 {
 
 struct BuildTask;
-struct PartitionToInsert;
+struct SharedBuild;
 
 using PartitionMask = UInt64;
 
@@ -189,13 +189,23 @@ struct Wakeup
     void notify();
 };
 
-/// An insert batch never splits a buffer.
-struct InsertBatch
+/// A worker detaches the current list and owns the partition until it finishes that list.
+struct PartitionToInsert
 {
-    size_t partition;
+    SharedBuild & build;
+    size_t index;
     Buffer * first;
-    Buffer * past_last;
     size_t rows;
+
+    PartitionToInsert(SharedBuild & build_, size_t index_, Buffer * first_, size_t rows_) noexcept
+        : build(build_)
+        , index(index_)
+        , first(first_)
+        , rows(rows_)
+    {
+    }
+    PartitionToInsert(const PartitionToInsert &) = delete;
+    ~PartitionToInsert();
 };
 
 /// Workers may append to a queue while its writer inserts the previous list.
@@ -214,8 +224,7 @@ struct alignas(64) QueueLock
 {
     std::mutex mutex;
     PartitionMask ready{};
-    PartitionMask ready_for_full_batch{};
-    unsigned previous_status{};
+    bool was_ready{};
 };
 
 struct SharedBuild
@@ -227,12 +236,11 @@ struct SharedBuild
     const size_t queue_lock_count;
     const size_t worker_count;
     const size_t max_blocks_per_batch;
-    const size_t preferred_insert_rows;
     const size_t retained_bytes_per_worker;
     const size_t output_capacity;
     VectorWithMemoryTracking<PartitionQueue> queues;
     VectorWithMemoryTracking<QueueLock> queue_locks;
-    VectorWithMemoryTracking<std::atomic<unsigned>> queue_status;
+    VectorWithMemoryTracking<std::atomic<bool>> queue_ready;
 
     VectorWithMemoryTracking<InputBlock> blocks;
     const UInt32 first_block_no;
@@ -249,14 +257,14 @@ struct SharedBuild
     bool tryReserveOutput(size_t bytes) noexcept;
     void releaseOutput(size_t bytes) noexcept;
     [[nodiscard]] size_t freeBuffer(Buffer * buffer) const noexcept;
-    void freeBefore(Buffer *& first, Buffer * past_last) noexcept;
+    void freeBuffers(Buffer *& first) noexcept;
     void finishScattering(size_t blocks_scattered);
     [[nodiscard]] bool hasReadyPartition() const;
     bool waitForMorePartitions();
     [[nodiscard]] size_t lockFor(size_t partition) const noexcept { return partition % queue_lock_count; }
     [[nodiscard]] PartitionMask bitFor(size_t partition) const noexcept { return PartitionMask{1} << (partition / queue_lock_count); }
     [[nodiscard]] size_t firstPartition(size_t lock_index, PartitionMask mask) const noexcept;
-    void updateReadyBits(size_t partition) noexcept;
+    void updateReadyBit(size_t partition) noexcept;
     void publishStatusAndUnlock(size_t lock_index, std::unique_lock<std::mutex> & lock);
 };
 
@@ -278,8 +286,7 @@ struct BuildWorker
     {
         virtual ~Operations() = default;
         virtual void scatter(BuildWorker & worker, InputBatch & batch) = 0;
-        /// The worker frees the buffers as soon as `insert` returns.
-        virtual bool insert(const InsertBatch & batch) = 0;
+        virtual bool insert(const PartitionToInsert & partition) = 0;
     };
 
     BuildResult run(const BuildTask & task, Operations & operations);
