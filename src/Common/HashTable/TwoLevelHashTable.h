@@ -113,12 +113,10 @@ public:
     std::vector<size_t> bucket_cells_prefix;
 
     /// Align each bucket's lookup data so it fits in one cache line.
-    struct alignas(32) BucketCells
+    struct alignas(16) BucketCells
     {
         const Cell * cells;
-        const Cell * cells_end;
         size_t mask; /// home cell is `cells[hash & mask]`
-        size_t prefix; /// `bucket_cells_prefix` of the bucket
     };
 
     DB::VectorWithMemoryTracking<BucketCells> bucket_cells;
@@ -463,7 +461,7 @@ public:
         {
             const size_t cells = impls[i].getBufferSizeInCells();
             bucket_cells_prefix[i] = run;
-            bucket_cells[i] = {.cells = impls[i].buf, .cells_end = impls[i].buf + cells, .mask = cells - 1, .prefix = run};
+            bucket_cells[i] = {.cells = impls[i].buf, .mask = cells - 1};
             run += cells;
         }
     }

@@ -265,38 +265,40 @@ void insertKey(MutableColumns & columns, const KeyLayout & layout, std::string_v
 
 }
 
-void HashJoinTable::freezeForProbing()
+void HashJoinTable::computeBucketPrefixes()
 {
-    amac_support = AmacSupport::Unsupported;
-    auto finish_fill = [&]<typename Table>(const std::shared_ptr<Table> & table)
+    auto compute = [&]<typename Table>(const std::shared_ptr<Table> & table)
     {
         if (!table)
             return;
         table->computeBucketPrefix();
-        if constexpr (is_partitioned_fixed_table<Table>)
-            table->restoreMinMaxOptimization();
-        else
+        if constexpr (!is_partitioned_fixed_table<Table>)
         {
             static_assert(Table::NUM_BUCKETS <= NUM_HASH_TABLE_BUCKETS);
             for (size_t i = 0; i < Table::NUM_BUCKETS; ++i)
                 bucket_is_robin_hood[i] = table->isRobinHood(i);
             has_robin_hood_buckets = std::ranges::contains(bucket_is_robin_hood, true);
+        }
+    };
+    std::visit([&](auto & maps_) { maps_.visit(key_type, compute); }, maps);
+}
+
+void HashJoinTable::freezeForProbing()
+{
+    computeBucketPrefixes();
+    amac_support = AmacSupport::Unsupported;
+    auto finish_fill = [&]<typename Table>(const std::shared_ptr<Table> & table)
+    {
+        if (!table)
+            return;
+        if constexpr (is_partitioned_fixed_table<Table>)
+            table->restoreMinMaxOptimization();
+        else
             /// AMAC does its own prefetching, so `auto` uses the ordinary prefetch threshold.
             amac_support
                 = table->getBufferSizeInBytes() > getMinBytesForPrefetchInJoin() ? AmacSupport::LargeTable : AmacSupport::SmallTable;
-        }
     };
     std::visit([&](auto & maps_) { maps_.visit(key_type, finish_fill); }, maps);
-}
-
-void HashJoinTable::computeBucketPrefixes()
-{
-    auto compute = []<typename Table>(const std::shared_ptr<Table> & table)
-    {
-        if (table)
-            table->computeBucketPrefix();
-    };
-    std::visit([&](auto & maps_) { maps_.visit(key_type, compute); }, maps);
 }
 
 size_t HashJoinTable::bufferBytes() const

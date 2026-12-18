@@ -4361,6 +4361,9 @@ void HashJoin::checkSizeLimitsAfterRound(const BuildRound & round, size_t not_re
 
 size_t HashJoin::closeRound(BuildRound & round, bool repeated)
 {
+    /// Other streams can look up known keys even if the round was refused or `finishPartitionedBlocks` throws.
+    if (repeated && canFilterKnownKeys())
+        data->tables.front()->computeBucketPrefixes();
     if (round.scatter && !round.stopped(*delayed))
         finishPartitionedBlocks(round);
     round.releaseScatter();
@@ -4368,9 +4371,6 @@ size_t HashJoin::closeRound(BuildRound & round, bool repeated)
     round.timer.reset();
     auto & state = *delayed;
     state.rounds_closed.fetch_add(1, std::memory_order_release);
-    /// Even after a refusal, other streams may look up known keys until the join switches.
-    if (repeated && canFilterKnownKeys())
-        data->tables.front()->computeBucketPrefixes();
     if (round.checked && data->budget->exhausted())
         state.round_refused.store(true, std::memory_order_relaxed);
     /// A round that stopped early hands the blocks that it did not insert whole over to another algorithm.
