@@ -9,7 +9,6 @@
 
 #include <memory>
 #include <pcg_random.hpp>
-#include <variant>
 
 namespace DB
 {
@@ -54,7 +53,7 @@ private:
     Chunk chunk;
 
     PaddedPODArray<UInt32> hash;
-    std::variant<IColumn::SmallSelector, IColumn::Selector> selector;
+    IColumn::Selector selector;
     Chunks output_chunks;
 };
 

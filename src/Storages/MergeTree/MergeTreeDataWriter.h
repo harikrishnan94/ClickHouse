@@ -14,8 +14,6 @@
 #include <Storages/MergeTree/MergedBlockOutputStream.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
 
-#include <variant>
-
 
 namespace DB
 {
@@ -23,13 +21,10 @@ namespace DB
 class DeduplicationInfo;
 using DeduplicationInfoPtr = std::shared_ptr<DeduplicationInfo>;
 
-/// `SelectorType` is `IColumn::Selector` or `IColumn::SmallSelector`. `selector` stays empty when there is one partition.
-/// With `IColumn::SmallSelector`, it is also empty past 65536 partitions; `partition_num_to_first_row` still lists them all.
-template <typename SelectorType>
 void buildScatterSelector(
     const ColumnRawPtrs & columns,
     PODArray<size_t> & partition_num_to_first_row,
-    SelectorType & selector,
+    IColumn::Selector & selector,
     size_t max_parts,
     ContextPtr context);
 
@@ -87,8 +82,6 @@ public:
     {
     }
 
-    using PartitionSelector = std::variant<IColumn::Selector, IColumn::SmallSelector>;
-
     /** Split the block to blocks, each of them must be written as separate part.
       *  (split rows by partition)
       * Works deterministically: if same block was passed, function will return same result in same order.
@@ -101,7 +94,7 @@ public:
         size_t max_parts,
         const StorageMetadataPtr & metadata_snapshot,
         ContextPtr context,
-        PartitionSelector * out_selector = nullptr);
+        IColumn::Selector * out_selector = nullptr);
 
     /// This structure contains not completely written temporary part.
     /// Some writes may happen asynchronously, e.g. for blob storages.

@@ -335,20 +335,6 @@ void flushBlocksToBuckets(Blocks & blocks, const GraceHashJoin::Buckets & bucket
         blocks[i].clear();
     }
 }
-
-Blocks scatterToBuckets(size_t max_num_buckets, const Names & key_names, const Block & block, size_t num_buckets)
-{
-    if (max_num_buckets <= 65536)
-        return JoinCommon::scatterBlockByHash<UInt16>(key_names, block, num_buckets);
-    return JoinCommon::scatterBlockByHash<UInt64>(key_names, block, num_buckets);
-}
-
-Blocks scatterToBuckets(size_t max_num_buckets, const Names & key_names, Block && block, size_t num_buckets)
-{
-    if (max_num_buckets <= 65536)
-        return JoinCommon::scatterBlockByHash<UInt16>(key_names, std::move(block), num_buckets);
-    return JoinCommon::scatterBlockByHash<UInt64>(key_names, std::move(block), num_buckets);
-}
 }
 
 GraceHashJoin::GraceHashJoin(
@@ -577,7 +563,7 @@ JoinResultPtr GraceHashJoin::joinBlock(Block block)
     /// number of buckets doesn't change after right table is split to buckets, i.e. read-only access to buckets
     /// so, no need to copy buckets here
     size_t num_buckets = getNumBuckets();
-    Blocks blocks = scatterToBuckets(max_num_buckets, left_key_names, block, num_buckets);
+    Blocks blocks = JoinCommon::scatterBlockByHash(left_key_names, block, num_buckets);
 
     block = std::move(blocks[current_bucket->idx]);
     flushBlocksToBuckets<JoinTableSide::Left>(blocks, buckets);
@@ -717,15 +703,13 @@ public:
         Buckets buckets_,
         InMemoryJoinPtr hash_join_,
         const Names & left_key_names_,
-        const Names & right_key_names_,
-        size_t max_num_buckets_)
+        const Names & right_key_names_)
         : current_bucket(current_bucket_)
         , buckets(std::move(buckets_))
         , hash_join(std::move(hash_join_))
         , left_reader(buckets[current_bucket]->getLeftTableReader())
         , left_key_names(left_key_names_)
         , right_key_names(right_key_names_)
-        , max_num_buckets(max_num_buckets_)
     {
     }
 
@@ -789,7 +773,7 @@ public:
             }
 
             // block comes from left_reader, need to join with right table to get the result.
-            Blocks blocks = scatterToBuckets(max_num_buckets, left_key_names, std::move(block), num_buckets);
+            Blocks blocks = JoinCommon::scatterBlockByHash(left_key_names, std::move(block), num_buckets);
             block = std::move(blocks[current_idx]);
 
             /*
@@ -832,7 +816,6 @@ public:
 
     Names left_key_names;
     Names right_key_names;
-    const size_t max_num_buckets;
 
     std::mutex extra_block_mutex;
     std::list<JoinResultPtr> not_processed_results TSA_GUARDED_BY(extra_block_mutex);
@@ -1096,7 +1079,7 @@ IBlocksStreamPtr GraceHashJoin::getDelayedBlocks()
     LOG_TRACE(log, "Loaded bucket {} with {}(/{}) rows, {}",
         bucket_idx, hash_join->getTotalRowCount(), num_rows, ReadableSize(hash_join->getTotalByteCount()));
 
-    return std::make_unique<DelayedBlocks>(bucket_idx, buckets, hash_join, left_key_names, right_key_names, max_num_buckets);
+    return std::make_unique<DelayedBlocks>(bucket_idx, buckets, hash_join, left_key_names, right_key_names);
 }
 
 GraceHashJoin::InMemoryJoinPtr GraceHashJoin::makeInMemoryJoin(const String & bucket_id, size_t parallel_streams)
@@ -1306,7 +1289,7 @@ void GraceHashJoin::repartitionCurrentBucket(Block leftover, JoinBuildContext co
             if (!block.rows())
                 return;
             max_block_rows = std::max(max_block_rows, block.rows());
-            Blocks blocks = scatterToBuckets(max_num_buckets, right_key_names, std::move(block), buckets_snapshot.size());
+            Blocks blocks = JoinCommon::scatterBlockByHash(right_key_names, std::move(block), buckets_snapshot.size());
             flushBlocksToBuckets<JoinTableSide::Right>(blocks, buckets_snapshot, bucket_index);
             if (!blocks[bucket_index].rows())
                 return;
@@ -1438,7 +1421,7 @@ void GraceHashJoin::addBlockToJoinImpl(
     }
     else
     {
-        Blocks blocks = scatterToBuckets(max_num_buckets, right_key_names, std::move(block), buckets_snapshot.size());
+        Blocks blocks = JoinCommon::scatterBlockByHash(right_key_names, std::move(block), buckets_snapshot.size());
         flushBlocksToBuckets<JoinTableSide::Right>(blocks, buckets_snapshot, bucket_index);
         current_block = std::move(blocks[bucket_index]);
     }
@@ -1497,7 +1480,7 @@ void GraceHashJoin::addBlockToJoinImpl(
             if (block_added)
                 return;
             LOG_TRACE(log, "mismatch buckets size. previous:{}, current:{}", buckets_snapshot.size(), current_buckets.size());
-            Blocks blocks = scatterToBuckets(max_num_buckets, right_key_names, std::move(current_block), current_buckets.size());
+            Blocks blocks = JoinCommon::scatterBlockByHash(right_key_names, std::move(current_block), current_buckets.size());
             flushBlocksToBuckets<JoinTableSide::Right>(blocks, current_buckets, bucket_index);
             current_block = std::move(blocks[bucket_index]);
         }

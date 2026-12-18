@@ -9,7 +9,6 @@
 #include <Columns/ColumnSparse.h>
 #include <Columns/replaceNegativeZeros.h>
 #include <Columns/ColumnNullable.h>
-#include <Columns/ColumnsCommon.h>
 #include <Columns/FilterDescription.h>
 
 #include <DataTypes/DataTypeCustomSimpleAggregateFunction.h>
@@ -839,14 +838,13 @@ std::optional<UInt32> oneScatterHash(const Strings & key_columns_names, const Bl
     return hash[0];
 }
 
-template <typename Id, Fn<size_t(size_t)> Sharder>
+template <Fn<size_t(size_t)> Sharder>
 static Blocks scatterBlockByHashImpl(const Strings & key_columns_names, Block block, size_t num_shards, Sharder sharder)
 {
     size_t num_cols = block.columns();
 
     const auto hash = hashKeysForScatter(key_columns_names, block);
-    const auto selector = hashToSelector<Id>(hash, sharder);
-    const auto counts = countColumnsSizeInSelector(num_shards, selector);
+    auto selector = hashToSelector(hash, sharder);
 
     Blocks result;
     result.reserve(num_shards);
@@ -858,7 +856,7 @@ static Blocks scatterBlockByHashImpl(const Strings & key_columns_names, Block bl
     for (size_t i = 0; i < num_cols; ++i)
     {
         auto & column = block.getByPosition(i).column;
-        auto dispatched_columns = column->scatterWithCounts(selector, counts);
+        auto dispatched_columns = column->scatter(num_shards, selector);
         column.reset();
         chassert(result.size() == dispatched_columns.size());
         for (size_t block_index = 0; block_index < num_shards; ++block_index)
@@ -869,7 +867,6 @@ static Blocks scatterBlockByHashImpl(const Strings & key_columns_names, Block bl
     return result;
 }
 
-template <typename Id>
 static Blocks scatterBlockByHashDispatch(const Strings & key_columns_names, Block block, size_t num_shards)
 {
     if (num_shards == 0)
@@ -877,20 +874,18 @@ static Blocks scatterBlockByHashDispatch(const Strings & key_columns_names, Bloc
     if (likely(isPowerOf2(num_shards)))
     {
         size_t mask = num_shards - 1;
-        return scatterBlockByHashImpl<Id>(key_columns_names, std::move(block), num_shards, [mask](size_t hash) { return hash & mask; });
+        return scatterBlockByHashImpl(key_columns_names, std::move(block), num_shards, [mask](size_t hash) { return hash & mask; });
     }
     /// Use the "fastrange" method from Daniel Lemire:
-    return scatterBlockByHashImpl<Id>(
+    return scatterBlockByHashImpl(
         key_columns_names, std::move(block), num_shards, [num_shards](size_t hash) { return ((hash & 0xFFFFFFFF) * num_shards) >> 32; });
 }
 
-template <typename Id>
 Blocks scatterBlockByHash(const Strings & key_columns_names, const Block & block, size_t num_shards)
 {
-    return scatterBlockByHashDispatch<Id>(key_columns_names, block, num_shards);
+    return scatterBlockByHashDispatch(key_columns_names, block, num_shards);
 }
 
-template <typename Id>
 Blocks scatterBlockByHash(const Strings & key_columns_names, Block && block, size_t num_shards)
 {
     if (num_shards == 1)
@@ -899,7 +894,7 @@ Blocks scatterBlockByHash(const Strings & key_columns_names, Block && block, siz
         result.emplace_back(std::move(block));
         return result;
     }
-    return scatterBlockByHashDispatch<Id>(key_columns_names, std::move(block), num_shards);
+    return scatterBlockByHashDispatch(key_columns_names, std::move(block), num_shards);
 }
 
 template<typename T>
@@ -910,7 +905,7 @@ static Blocks scatterBlockByHashForList(const Strings & key_columns_names, const
     {
         if (block.rows() == 0)
             continue;
-        auto scattered = scatterBlockByHash<UInt64>(key_columns_names, block, num_shards);
+        auto scattered = scatterBlockByHash(key_columns_names, block, num_shards);
         for (size_t i = 0; i < num_shards; ++i)
             scattered_blocks[i].emplace_back(std::move(scattered[i]));
     }
@@ -933,11 +928,6 @@ Blocks scatterBlockByHash(const Strings & key_columns_names, const BlocksList & 
 {
     return scatterBlockByHashForList(key_columns_names, blocks, num_shards);
 }
-
-template Blocks scatterBlockByHash<UInt16>(const Strings &, const Block &, size_t);
-template Blocks scatterBlockByHash<UInt64>(const Strings &, const Block &, size_t);
-template Blocks scatterBlockByHash<UInt16>(const Strings &, Block &&, size_t);
-template Blocks scatterBlockByHash<UInt64>(const Strings &, Block &&, size_t);
 
 bool hasNonJoinedBlocks(const TableJoin & table_join)
 {

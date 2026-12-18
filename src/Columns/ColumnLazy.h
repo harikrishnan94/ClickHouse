@@ -108,6 +108,7 @@ public:
     ColumnPtr permute(PermutationView perm, size_t limit) const override;
     ColumnPtr index(const IColumn & indexes, size_t limit) const override;
     ColumnPtr replicate(OffsetsView offsets) const override;
+    VectorWithMemoryTracking<MutableColumnPtr> scatter(size_t num_columns, SelectorView selector) const override;
     void gather(ColumnGathererStream & gatherer_stream) override;
 
 #if !defined(DEBUG_OR_SANITIZER_BUILD)
@@ -154,10 +155,6 @@ public:
     const CapturedColumns & getColumns() const { return captured_columns; }
 
     SerializationPtr getDefaultSerialization() const;
-
-protected:
-    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SelectorView selector, std::span<const size_t> counts) const override;
-    VectorWithMemoryTracking<MutableColumnPtr> doScatter(SmallSelectorView selector, std::span<const size_t> counts) const override;
 };
 
 }

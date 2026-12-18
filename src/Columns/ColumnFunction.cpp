@@ -377,19 +377,22 @@ ColumnPtr ColumnFunction::index(const IColumn & indexes, size_t limit) const
         shared_node);
 }
 
-template <typename SelectorType>
-VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::scatterImpl(const SelectorType & selector, std::span<const size_t> counts) const
+VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::scatter(size_t num_columns,
+                                                      IColumn::SelectorView selector) const
 {
     if (elements_size != selector.size())
         throw Exception(ErrorCodes::SIZES_OF_COLUMNS_DOESNT_MATCH, "Size of selector ({}) doesn't match size of column ({})",
                         selector.size(), elements_size);
 
-    const size_t num_columns = counts.size();
+    VectorWithMemoryTracking<size_t> counts;
+    if (captured_columns.empty())
+        counts = countColumnsSizeInSelector(num_columns, selector);
+
     VectorWithMemoryTracking<ColumnsWithTypeAndName> captures(num_columns, captured_columns);
 
     for (size_t capture = 0; capture < captured_columns.size(); ++capture)
     {
-        auto parts = captured_columns[capture].column->scatterWithCounts(selector, counts);
+        auto parts = captured_columns[capture].column->scatter(num_columns, selector);
         for (size_t part = 0; part < num_columns; ++part)
             captures[part][capture].column = std::move(parts[part]);
     }
@@ -398,10 +401,12 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::scatterImpl(const Sel
     columns.reserve(num_columns);
     for (size_t part = 0; part < num_columns; ++part)
     {
+        auto & capture = captures[part];
+        size_t capture_size = capture.empty() ? counts[part] : capture.front().column->size();
         columns.emplace_back(ColumnFunction::create(
-            counts[part],
+            capture_size,
             function,
-            std::move(captures[part]),
+            std::move(capture),
             is_short_circuit_argument,
             is_function_compiled,
             recursively_convert_result_to_full_column_if_low_cardinality,
@@ -412,16 +417,6 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::scatterImpl(const Sel
     }
 
     return columns;
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::doScatter(SelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnFunction::doScatter(SmallSelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
 }
 
 size_t ColumnFunction::byteSize() const

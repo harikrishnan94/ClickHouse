@@ -4,7 +4,6 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Functions/FunctionFactory.h>
-#include <Columns/ColumnsCommon.h>
 #include <Columns/ColumnsNumber.h>
 #include <Columns/ColumnConst.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -179,13 +178,8 @@ ChunkPartitioner::partitionChunk(const Chunk & chunk)
 
     std::vector<std::pair<ChunkPartitioner::PartitionKey, Chunk>> result;
     PODArray<size_t> partition_num_to_first_row;
-    MergeTreeDataWriter::PartitionSelector selector;
-    if (max_partitions_count <= 65536)
-        selector.emplace<IColumn::SmallSelector>();
-    std::visit([&](auto & typed_selector)
-    {
-        buildScatterSelector(raw_columns, partition_num_to_first_row, typed_selector, 0, Context::getGlobalContextInstance());
-    }, selector);
+    IColumn::Selector selector;
+    buildScatterSelector(raw_columns, partition_num_to_first_row, selector, 0, Context::getGlobalContextInstance());
 
     size_t partitions_count = partition_num_to_first_row.size();
     if (partitions_count > max_partitions_count)
@@ -195,7 +189,8 @@ ChunkPartitioner::partitionChunk(const Chunk & chunk)
             partitions_count,
             max_partitions_count);
     chassert(partitions_count > 0);
-    result.reserve(partitions_count);
+    std::vector<std::pair<ChunkPartitioner::PartitionKey, MutableColumns>> result_columns;
+    result_columns.reserve(partitions_count);
 
     for (size_t i = 0; i < partitions_count; ++i)
     {
@@ -212,23 +207,29 @@ ChunkPartitioner::partitionChunk(const Chunk & chunk)
                     "Cannot write a partition value that is not valid UTF-8 into Iceberg partition column '{}'",
                     columns_to_apply[transform_ind]);
         }
-        result.emplace_back(std::move(partition_key), Chunk{});
+        result_columns.push_back({std::move(partition_key), chunk.cloneEmptyColumns()});
     }
 
-    if (partitions_count == 1)
+    for (size_t col = 0; col < chunk.getNumColumns(); ++col)
     {
-        MutableColumns columns;
-        columns.reserve(chunk.getNumColumns());
-        for (const auto & column : chunk.getColumns())
-            columns.push_back(column->cloneFinalized());
-        result[0].second.setColumns(std::move(columns), chunk.getNumRows());
-        return result;
+        if (partitions_count > 1)
+        {
+            auto scattered = chunk.getColumns()[col]->scatter(partitions_count, selector);
+            for (size_t i = 0; i < partitions_count; ++i)
+                result_columns[i].second[col] = std::move(scattered[i]);
+        }
+        else
+        {
+            result_columns[0].second[col] = chunk.getColumns()[col]->cloneFinalized();
+        }
     }
 
-    auto scattered = std::visit(
-        [&](const auto & typed_selector) { return scatterColumns(chunk.getColumns(), partitions_count, typed_selector); }, selector);
-    for (size_t i = 0; i < partitions_count; ++i)
-        result[i].second.setColumns(std::move(scattered.pieces[i]), scattered.rows[i]);
+    result.reserve(result_columns.size());
+    for (auto && [key, partition_columns] : result_columns)
+    {
+        size_t column_size = partition_columns[0]->size();
+        result.push_back({key, Chunk(std::move(partition_columns), column_size)});
+    }
     return result;
 }
 

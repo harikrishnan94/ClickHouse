@@ -266,26 +266,15 @@ ColumnPtr ColumnMap::replicate(OffsetsView offsets) const
     return ColumnMap::create(std::move(replicated), statistics);
 }
 
-template <typename SelectorType>
-VectorWithMemoryTracking<MutableColumnPtr> ColumnMap::scatterImpl(const SelectorType & selector, std::span<const size_t> counts) const
+VectorWithMemoryTracking<MutableColumnPtr> ColumnMap::scatter(size_t num_columns, SelectorView selector) const
 {
-    auto scattered_columns = nested->scatterWithCounts(selector, counts);
+    auto scattered_columns = nested->scatter(num_columns, selector);
     VectorWithMemoryTracking<MutableColumnPtr> res;
-    res.reserve(counts.size());
+    res.reserve(num_columns);
     for (auto && scattered : scattered_columns)
         res.push_back(ColumnMap::create(std::move(scattered), statistics));
 
     return res;
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnMap::doScatter(SelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnMap::doScatter(SmallSelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
 }
 
 #if !defined(DEBUG_OR_SANITIZER_BUILD)

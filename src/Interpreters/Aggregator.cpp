@@ -16,7 +16,6 @@
 #include <AggregateFunctions/Combinators/AggregateFunctionState.h>
 #include <Columns/ColumnAggregateFunction.h>
 #include <Columns/ColumnFixedString.h>
-#include <Columns/ColumnsCommon.h>
 #include <Columns/ColumnLowCardinality.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnReplicated.h>
@@ -7769,10 +7768,10 @@ void NO_INLINE Aggregator::convertBlockToTwoLevelImpl(
     size_t rows,
     std::vector<AggregatedChunk> & destinations) const
 {
-    static_assert(Method::Data::NUM_BUCKETS <= 65536);
+    size_t num_columns = source.size();
 
     /// Create a 'selector' that will contain bucket index for every row. It will be used to scatter rows to buckets.
-    IColumn::SmallSelector selector(rows);
+    IColumn::Selector selector(rows);
 
     /// Disable cache for simple count aggregation
     if (is_simple_count)
@@ -7793,7 +7792,7 @@ void NO_INLINE Aggregator::convertBlockToTwoLevelImpl(
             auto hash = state.getHash(method.data, i, *pool);
             auto bucket = method.data.getBucketFromHash(hash);
 
-            selector[i] = static_cast<UInt16>(bucket);
+            selector[i] = bucket;
         }
     }
     else
@@ -7814,24 +7813,28 @@ void NO_INLINE Aggregator::convertBlockToTwoLevelImpl(
             auto hash = state.getHash(method.data, i, *pool);
             auto bucket = method.data.getBucketFromHash(hash);
 
-            selector[i] = static_cast<UInt16>(bucket);
+            selector[i] = bucket;
         }
     }
 
-    size_t num_buckets = destinations.size();
-    auto scattered = scatterColumns(source, num_buckets, selector);
+    UInt32 num_buckets = static_cast<UInt32>(destinations.size());
 
-    for (size_t bucket = 0; bucket < num_buckets; ++bucket)
+    for (size_t column_idx = 0; column_idx < num_columns; ++column_idx)
     {
-        if (scattered.rows[bucket] == 0)
-            continue;
+        auto scattered_columns = source[column_idx]->scatter(num_buckets, selector);
 
-        destinations[bucket].bucket_num = static_cast<Int32>(bucket);
+        for (UInt32 bucket = 0, size = num_buckets; bucket < size; ++bucket)
+        {
+            if (!scattered_columns[bucket]->empty())
+            {
+                destinations[bucket].bucket_num = static_cast<Int32>(bucket);
+                destinations[bucket].chunk.addColumn(std::move(scattered_columns[bucket]));
+            }
 
-        /** Inserted columns of type ColumnAggregateFunction will own states of aggregate functions
-          *  by holding shared_ptr to source column. See ColumnAggregateFunction.h
-          */
-        destinations[bucket].chunk.setColumns(std::move(scattered.pieces[bucket]), scattered.rows[bucket]);
+            /** Inserted columns of type ColumnAggregateFunction will own states of aggregate functions
+              *  by holding shared_ptr to source column. See ColumnAggregateFunction.h
+              */
+        }
     }
 }
 

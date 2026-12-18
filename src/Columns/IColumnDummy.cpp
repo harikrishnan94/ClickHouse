@@ -102,27 +102,18 @@ ColumnPtr IColumnDummy::replicate(OffsetsView offsets) const
     return cloneDummy(offsets.back());
 }
 
-template <typename SelectorType>
-VectorWithMemoryTracking<MutableColumnPtr> IColumnDummy::scatterImpl(const SelectorType & selector, std::span<const size_t> counts) const
+VectorWithMemoryTracking<MutableColumnPtr> IColumnDummy::scatter(size_t num_columns, SelectorView selector) const
 {
     if (s != selector.size())
         throw Exception(ErrorCodes::SIZES_OF_COLUMNS_DOESNT_MATCH, "Size of selector doesn't match size of column.");
 
-    VectorWithMemoryTracking<MutableColumnPtr> res(counts.size());
-    for (size_t i = 0; i < counts.size(); ++i)
+    auto counts = countColumnsSizeInSelector(num_columns, selector);
+
+    VectorWithMemoryTracking<MutableColumnPtr> res(num_columns);
+    for (size_t i = 0; i < num_columns; ++i)
         res[i] = cloneResized(counts[i]);
 
     return res;
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> IColumnDummy::doScatter(SelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> IColumnDummy::doScatter(SmallSelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
 }
 
 double IColumnDummy::getRatioOfDefaultRows(double) const

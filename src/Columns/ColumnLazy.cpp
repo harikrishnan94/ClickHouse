@@ -265,12 +265,7 @@ ColumnPtr ColumnLazy::replicate(OffsetsView) const
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method replicate is not supported for {}", getName());
 }
 
-VectorWithMemoryTracking<MutableColumnPtr> ColumnLazy::doScatter(SelectorView, std::span<const size_t>) const
-{
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method scatter is not supported for {}", getName());
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnLazy::doScatter(SmallSelectorView, std::span<const size_t>) const
+VectorWithMemoryTracking<MutableColumnPtr> ColumnLazy::scatter(size_t, SelectorView) const
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method scatter is not supported for {}", getName());
 }

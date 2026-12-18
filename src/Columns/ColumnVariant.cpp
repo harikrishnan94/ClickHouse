@@ -1405,16 +1405,14 @@ ColumnPtr ColumnVariant::replicate(OffsetsView replicate_offsets) const
     return ColumnVariant::create(new_local_discriminators, new_variants, local_to_global_discriminators);
 }
 
-template <typename SelectorType>
-VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatterImpl(const SelectorType & selector, std::span<const size_t> counts) const
+VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatter(size_t num_columns, SelectorView selector) const
 {
-    const size_t num_columns = counts.size();
     const size_t num_variants = variants.size();
 
     /// If we have only NULLs, we need to scatter only local_discriminators.
     if (hasOnlyNulls())
     {
-        auto scattered_local_discriminators = local_discriminators->scatterWithCounts(selector, counts);
+        auto scattered_local_discriminators = local_discriminators->scatter(num_columns, selector);
         VectorWithMemoryTracking<MutableColumnPtr> result;
         result.reserve(num_columns);
         for (size_t i = 0; i != num_columns; ++i)
@@ -1434,8 +1432,8 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatterImpl(const Sele
     /// In this case we can just scatter local_discriminators and this non empty variant.
     if (auto non_empty_local_discr = getLocalDiscriminatorOfOneNoneEmptyVariantNoNulls())
     {
-        auto scattered_local_discriminators = local_discriminators->scatterWithCounts(selector, counts);
-        auto scattered_non_empty_variant = variants[*non_empty_local_discr]->scatterWithCounts(selector, counts);
+        auto scattered_local_discriminators = local_discriminators->scatter(num_columns, selector);
+        auto scattered_non_empty_variant = variants[*non_empty_local_discr]->scatter(num_columns, selector);
         VectorWithMemoryTracking<MutableColumnPtr> result;
         result.reserve(num_columns);
         for (size_t i = 0; i != num_columns; ++i)
@@ -1456,7 +1454,7 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatterImpl(const Sele
     }
 
     /// Create selector for each variant according to local_discriminators.
-    VectorWithMemoryTracking<PaddedPODArray<typename SelectorType::value_type>> nested_selectors(num_variants);
+    VectorWithMemoryTracking<Selector> nested_selectors(num_variants);
     for (size_t i = 0; i != num_variants; ++i)
         nested_selectors[i].reserve_exact(variants[i]->size());
 
@@ -1468,7 +1466,7 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatterImpl(const Sele
             nested_selectors[discr].push_back(selector[i]);
     }
 
-    auto scattered_local_discriminators = local_discriminators->scatterWithCounts(selector, counts);
+    auto scattered_local_discriminators = local_discriminators->scatter(num_columns, selector);
     VectorWithMemoryTracking<VectorWithMemoryTracking<MutableColumnPtr>> nested_scattered_variants;
     nested_scattered_variants.reserve(num_variants);
     for (size_t i = 0; i != num_variants; ++i)
@@ -1486,16 +1484,6 @@ VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::scatterImpl(const Sele
     }
 
     return result;
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::doScatter(SelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
-}
-
-VectorWithMemoryTracking<MutableColumnPtr> ColumnVariant::doScatter(SmallSelectorView selector, std::span<const size_t> counts) const
-{
-    return scatterImpl(selector, counts);
 }
 
 bool ColumnVariant::hasEqualValues() const
