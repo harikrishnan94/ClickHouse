@@ -138,7 +138,6 @@ struct AmacFindPolicy
     KeyGetterField key_getter;
     const Map & map;
     const Bucket * buckets = nullptr;
-    const size_t * prefixes = nullptr;
     Bucket table{};
     size_t first = 0;
     const UInt8 * skip_data = nullptr; /// indexed by the block row, not by the position
@@ -193,7 +192,7 @@ struct AmacFindPolicy
         const Bucket & bucket = bucketOf(ring, s);
         size_t offset = static_cast<size_t>(cell - bucket.cells) + 1;
         if constexpr (!one_bucket)
-            offset += prefixes[ring.bucket[s]];
+            offset += bucket.prefix;
         return offset;
     }
 
@@ -318,7 +317,7 @@ struct AmacFindPolicy
                 return miss(ring, s);
             ring.distance[s] = distance + 1;
         }
-        if (++cell == bucket.cells + bucket.mask + 1) [[unlikely]]
+        if (++cell == bucket.cells_end) [[unlikely]]
             cell = bucket.cells;
         ring.cell[s] = cell;
         prefetchCell(cell);
@@ -384,7 +383,6 @@ struct AmacLookup
             .key_getter = key_getter,
             .map = map,
             .buckets = map.bucket_cells.data(),
-            .prefixes = map.bucket_cells_prefix.data(),
             .table = map.bucket_cells.front(),
             .first = args.rows.first,
             .skip_data = skip_data,

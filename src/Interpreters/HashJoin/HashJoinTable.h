@@ -360,7 +360,7 @@ public:
 
     /// Computes bucket cell ranges and prefix sums, direct-addressed min/max bounds, and AMAC support. Call after the last build round.
     void freezeForProbing();
-    /// Refresh the cell pointers, offsets and probing modes for known-key lookups after a round, while no insert runs.
+    /// Refresh the cell offsets for known-key lookups after a round, while no insert runs.
     void computeBucketPrefixes();
 
     bool shouldUseAmacLookup(HashJoinAmacMode mode) const
