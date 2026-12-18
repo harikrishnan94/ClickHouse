@@ -101,7 +101,7 @@ struct HashJoinBuildLayout
     }
 };
 
-/// A checked insert keeps the key that crosses the fill limit and stops before the next one.
+/// A checked insert keeps the key that crosses the fill limit when growth is refused.
 struct JoinGrowthStop
 {
     bool growth_disabled = false;
@@ -113,11 +113,36 @@ class JoinHashTableGrower : public Base
 {
 public:
     JoinGrowthStop * growth_stop = nullptr;
+    size_t reserved_cells = 0;
+    static constexpr size_t round_max_fill_percent = 75;
+
+    void increaseSize()
+    {
+        const size_t previous = this->bufSize();
+        Base::increaseSize();
+        if (previous >= reserved_cells || this->bufSize() < reserved_cells)
+            return;
+
+        /// A small bucket can quadruple, skipping the size reserved by the round.
+        if (this->bufSize() > reserved_cells)
+            this->setBufSize(reserved_cells);
+
+        applyRoundFillLimit();
+    }
+
+    /// Keep the higher fill limit of a bucket that already switched to Robin Hood hashing.
+    void applyRoundFillLimit()
+    {
+        const size_t cells = this->bufSize();
+        const size_t max_fill = cells / 100 * round_max_fill_percent + cells % 100 * round_max_fill_percent / 100;
+        if (this->overflow(max_fill))
+            this->setMaxFill(max_fill);
+    }
 
     /// Called by the hash table instead of a resize, see `HashTable::emplaceNonZeroImpl`.
     [[nodiscard]] bool refuseGrowthIfDisabled() const
     {
-        if (!growth_stop || !growth_stop->growth_disabled)
+        if (!growth_stop || !growth_stop->growth_disabled || this->bufSize() < reserved_cells)
             return false;
         growth_stop->growth_refused = true;
         return true;
@@ -1186,7 +1211,7 @@ private:
     /// if that size is larger and, for a two-level map, the tables of `plan` fit in the L2 cache.
     std::optional<RoundPlan> planWithLargerBuckets(size_t keys, const RoundPlan & plan) const;
     /// During a resize, up to `workers` old buffers can be live alongside their replacements.
-    RoundPlan withOldBuffers(RoundPlan plan, size_t workers) const;
+    RoundPlan withOldBuffers(RoundPlan plan, size_t workers, bool grows_with_keys = false) const;
     /// The used flags of a join with a flag per cell, for a table of `cells` cells. Zero for any other join.
     size_t cellFlagsBytes(size_t cells) const;
     /// Reserve the probe flags while the build can still be replayed.

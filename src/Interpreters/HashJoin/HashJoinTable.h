@@ -302,15 +302,14 @@ public:
         absl::FunctionRef<void(size_t, bool)> add_bytes,
         absl::FunctionRef<bool(size_t)> reserve_arena);
 
-    /// Set the size before insertion. Each bucket's first writer applies it.
-    void setRoundBucketSize(size_t cells, bool robin_hood, bool may_grow)
+    /// Each bucket's first writer allocates `cells`. A zero reservation allows unrestricted growth.
+    void setRoundBucketSize(size_t cells, bool robin_hood, size_t reserved_cells)
     {
         round_cells = cells;
         round_robin_hood = robin_hood;
-        bucket_states.fill({.stop = {.growth_disabled = !may_grow}});
+        round_reserved_cells = reserved_cells;
+        bucket_states.fill({.stop = {.growth_disabled = reserved_cells != 0}});
     }
-
-    void leaveRoundUnsized() { setRoundBucketSize(0, false, true); }
 
     /// Only the worker that owns this bucket touches its state.
     template <typename Bucket>
@@ -506,8 +505,14 @@ private:
         if (round_cells)
             bucket.resizeWithMaxFill(round_cells, roundMaxFillPercent(round_cells, round_robin_hood), round_robin_hood);
         else
-            bucket.reserve(min_round_keys);
+        {
+            /// `reserve` starts with two cells per key. An earlier round may already have reached the reservation.
+            bucket.reserve(round_reserved_cells ? std::min(min_round_keys, round_reserved_cells / 2) : min_round_keys);
+            if (round_reserved_cells && bucket.getBufferSizeInCells() >= round_reserved_cells)
+                bucket.getGrower().applyRoundFillLimit();
+        }
         bucket.getGrower().growth_stop = &stop;
+        bucket.getGrower().reserved_cells = round_reserved_cells;
     }
 
     template <Type TYPE, typename Maps>
@@ -621,8 +626,7 @@ private:
     static constexpr size_t min_arena_chunk_bytes = 64 * 1024;
     static constexpr size_t max_arena_chunk_bytes = 4 * 1024 * 1024;
     size_t arena_chunk_bytes = 0;
-    /// A bucket that a round sized grows only once it is filled above this, unless it is in the Robin Hood mode.
-    static constexpr size_t round_max_fill_percent = 75;
+    static constexpr size_t round_max_fill_percent = HashJoin::JoinTwoLevelHashTableGrower::round_max_fill_percent;
     struct BucketState
     {
         JoinGrowthStop stop;
@@ -630,6 +634,7 @@ private:
     };
     std::array<BucketState, NUM_HASH_TABLE_BUCKETS> bucket_states{};
     size_t round_cells = 0;
+    size_t round_reserved_cells = 0;
     bool round_robin_hood = false;
     /// When the buckets of the maps switch to the Robin Hood mode.
     RobinHoodMode robin_hood_buckets = RobinHoodMode::Never;

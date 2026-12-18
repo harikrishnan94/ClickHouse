@@ -142,9 +142,8 @@ bool useZeroCopyApproach(const Block & from_block)
         > threshold;
 }
 
-/// A round that checks the spill budget sizes each bucket so that the keys the sketch counted fill it to at most this, and a miss
-/// of the sketch moves the fill only a little. Its buckets never grow, and an insert stops above
-/// `HashJoinTable::round_max_fill_percent`, which an accurate sketch never reaches.
+/// Reserve enough cells for the estimated keys at this fill. The gap to `HashJoinTable::round_max_fill_percent`
+/// leaves room for errors in the sketch.
 constexpr double round_target_fill = 0.53;
 /// The same for a bucket in the Robin Hood mode, whose limit is 0.9.
 constexpr double robin_hood_round_target_fill = 0.8;
@@ -3578,10 +3577,17 @@ std::optional<HashJoin::RoundPlan> HashJoin::planWithLargerBuckets(size_t keys, 
     return planRound(keys, /*bucket_cells_limit=*/0, /*min_bucket_cells=*/cells);
 }
 
-HashJoin::RoundPlan HashJoin::withOldBuffers(RoundPlan plan, size_t workers) const
+HashJoin::RoundPlan HashJoin::withOldBuffers(RoundPlan plan, size_t workers, bool grows_with_keys) const
 {
     const HashJoinTable & table = *data->tables.front();
-    if (plan.bucket_cells)
+    if (grows_with_keys)
+    {
+        /// A bucket can grow several times. Its last old buffer is at most half the reserved size.
+        /// Each resize at least doubles capacity, so the planned increase also bounds the old buffers.
+        const size_t bytes = JoinSpillBudget::mul(plan.bucket_cells / 2, table.cellSize());
+        plan.transient_bytes = std::min(plan.table_bytes_increase, JoinSpillBudget::mul(bytes, workers));
+    }
+    else if (plan.bucket_cells)
         plan.transient_bytes = table.largestBufferBytesBelow(plan.bucket_cells, workers);
     return plan;
 }
@@ -4021,6 +4027,16 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     const size_t max_bytes_in_join = table_join->sizeLimits().max_bytes;
     const bool may_reach_max_bytes = max_bytes_in_join && state.checks_join_size_limits.load(std::memory_order_relaxed)
         && JoinSpillBudget::add(getTotalByteCount(), plan.bytes()) >= max_bytes_in_join;
+    /// Sizing every bucket up front can reach `max_bytes_in_join` before the keys need that space.
+    /// A checked round that needs Robin Hood hashing must apply its higher fill limit up front.
+    const auto grows_with_keys = [&](const RoundPlan & candidate)
+    {
+        if (checked)
+            return may_reach_max_bytes && !candidate.robin_hood;
+        /// `OR` joins do not sketch their keys.
+        return may_reach_max_bytes || multiple_clauses;
+    };
+
     /// The last round takes the sparser tables if they fit. A join that cannot spill takes them as a join with a budget does.
     /// Without a budget, a one-bucket map takes them in every round. A one-bucket map of `keepPlannedTableSize` never takes them.
     const bool cannot_spill = unlimited && !right_blocks_may_be_taken;
@@ -4035,9 +4051,10 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     {
         auto acquire = [&](RoundPlan & candidate, size_t bytes_to_keep_free = 0)
         {
+            const bool grow = grows_with_keys(candidate);
             if (scatter_plan)
             {
-                auto parallel = candidate;
+                auto parallel = grow ? withOldBuffers(candidate, round.max_workers, /*grows_with_keys=*/true) : candidate;
                 const size_t last_chunks = JoinSpillBudget::mul(table.arenaChunkBytes(), round.max_workers);
                 const size_t slack = std::max(arena_slack, std::min(last_chunks, candidate.arena_bytes));
                 parallel.arena_bytes = JoinSpillBudget::add(candidate.arena_bytes, slack);
@@ -4054,7 +4071,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
                 }
             }
 
-            candidate = withOldBuffers(candidate, 1);
+            candidate = withOldBuffers(candidate, 1, grow);
             if (workload)
                 candidate.arena_bytes = std::max(candidate.arena_bytes, first_chunk);
             return round.tryReserve(*data->budget, candidate.bytes(), candidate.bytes(), bytes_to_keep_free);
@@ -4166,16 +4183,15 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     if (buckets > 1)
         data->growth_budget.configure(data->total_bytes, table.cellSize(), buckets, round.max_workers);
 
-    /// `OR` does not sketch keys. A checked round must honor its reservation even near a size limit.
-    const bool grows_with_keys = !checked && (may_reach_max_bytes || multiple_clauses);
-    if (grows_with_keys)
+    const size_t reserved_cells = checked ? plan.bucket_cells : 0;
+    if (grows_with_keys(plan))
     {
         for (auto & clause_table : data->tables)
-            clause_table->leaveRoundUnsized();
+            clause_table->setRoundBucketSize(/*cells=*/0, /*robin_hood=*/false, reserved_cells);
     }
     else if (plan.bucket_cells)
     {
-        table.setRoundBucketSize(plan.bucket_cells, plan.robin_hood, /*may_grow=*/!checked);
+        table.setRoundBucketSize(plan.bucket_cells, plan.robin_hood, reserved_cells);
         if (plan.robin_hood && table.robinHoodOnMemoryPressure())
             ProfileEvents::increment(ProfileEvents::JoinRobinHoodSwitchesOnMemoryPressure, buckets);
     }
@@ -4371,7 +4387,8 @@ size_t HashJoin::closeRound(BuildRound & round, bool repeated)
     round.timer.reset();
     auto & state = *delayed;
     state.rounds_closed.fetch_add(1, std::memory_order_release);
-    if (round.checked && data->budget->exhausted())
+    /// A fixed map can exceed the spill threshold even when there are no blocks to spill.
+    if (round.checked && !round.blocks.empty() && data->budget->exhausted())
         state.round_refused.store(true, std::memory_order_relaxed);
     /// A round that stopped early hands the blocks that it did not insert whole over to another algorithm.
     const bool stopped_early = round.stopped(state);
