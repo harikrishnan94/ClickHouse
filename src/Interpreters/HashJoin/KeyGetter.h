@@ -196,9 +196,6 @@ struct LowCardinalityKeyGetterForJoin
 /// - `void buildKeys(size_t begin, size_t end, UInt128 * keys, const UInt8 * skip)`, which sets `keys[i - begin]` to the
 ///   key of row `i` for the rows [begin, end). `skip` is the skip bytes of the block: the keys of the rows `i` with
 ///   `skip[i] != 0` may be left unset.
-/// `prepareRange` targets 256 rows per chunk. A search likely to stop at `max_joined_block_rows`
-/// starts at 8 rows and doubles the target up to 256. `prepareAscendingRows` prepares a list at once.
-/// The parallel build calls `buildKeys` while counting rows per bucket and scatters the same keys for insertion.
 /// The caller must not read the key of a row that the skip bytes mark, not even to prefetch it.
 template <typename Derived>
 struct PreparedJoinKeys
@@ -208,7 +205,6 @@ struct PreparedJoinKeys
     /// The rows that `SipHashStrings` hashes as one group.
     static constexpr size_t min_chunk_rows = 8;
 
-    /// The buffer starts at `ready_begin`. An empty buffer means each key is built where it is read.
     size_t ready_begin = 0;
     PaddedPODArray<UInt128> prepared_keys;
     size_t prepare_end = 0;

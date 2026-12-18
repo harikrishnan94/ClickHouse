@@ -195,7 +195,6 @@ size_t HashJoinTable::arenaBytes() const
 
 std::vector<std::unique_ptr<Arena>> HashJoinTable::releaseArenas()
 {
-    /// An arena allocates its first chunk on its first use, so the arena of a stream that inserted nothing holds nothing.
     std::vector<std::unique_ptr<Arena>> res;
     for (auto & arena : arenas)
         if (arena && arena->allocatedBytes() != 0)
@@ -372,8 +371,9 @@ size_t HashJoinTable::largestBufferBytesBelow(size_t cells, size_t count) const
     }, maps);
 
     size_t total = 0;
-    for (size_t degree = buckets_by_degree.size(); degree-- > 0 && count;)
+    for (size_t degree = buckets_by_degree.size(); degree && count;)
     {
+        --degree;
         const size_t taken = std::min(count, buckets_by_degree[degree]);
         total += taken * (1uz << degree);
         count -= taken;

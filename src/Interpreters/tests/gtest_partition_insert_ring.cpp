@@ -18,7 +18,7 @@ using namespace DB::JoinPartitionedBuild;
 namespace
 {
 
-/// The fill limit of a round that sizes the maps, `HashJoinTable::round_max_fill_percent`, which is private.
+/// Mirror `HashJoinTable::round_max_fill_percent` for a pre-sized bucket with linear probing.
 constexpr size_t round_max_fill_percent = 75;
 
 struct KeyStores
@@ -72,7 +72,7 @@ void checkRingMatchesSequential(
     {
         return [&](size_t i, typename Map::LookupResult it, bool inserted)
         {
-            /// `emplaceIfZero` uses separate storage and does not copy the key.
+            /// The zero-key slot has no stored key to compare.
             if (keys[i] != Key{})
                 EXPECT_TRUE(it->getKey() == keys[i]) << "row " << i;
             if (inserted || (std::is_same_v<Maps, HashJoin::MapsOne> && test.take_last))
@@ -97,22 +97,15 @@ void checkRingMatchesSequential(
         return !(inserted && stop.growth_refused);
     };
 
-    /// The index of the insert that stopped growth, or `keys.size` if all rows fit.
-    size_t ring_end = keys.size();
-    size_t sequential_end = keys.size();
     for (size_t i = 0; i < test.prefill; ++i)
     {
         ASSERT_TRUE(emplace_row(ring_map, ring_stop, ring_store, i));
         ASSERT_TRUE(emplace_row(sequential_map, sequential_stop, sequential_store, i));
     }
-    for (size_t i = test.prefill; i < keys.size(); ++i)
-    {
-        if (!emplace_row(sequential_map, sequential_stop, sequential_store, i))
-        {
-            sequential_end = i;
-            break;
-        }
-    }
+
+    size_t sequential_end = test.prefill;
+    while (sequential_end < keys.size() && emplace_row(sequential_map, sequential_stop, sequential_store, sequential_end))
+        ++sequential_end;
 
     const size_t cells_before = ring_map.getBufferSizeInCells();
     const auto ring_run_store = [&](size_t i, typename Map::LookupResult it, bool inserted)
@@ -128,30 +121,24 @@ void checkRingMatchesSequential(
         return emplace_row(ring_map, ring_stop, ring_store, i);
     };
     size_t mid_slice_hand_offs = 0;
-    for (size_t i = test.prefill; i < keys.size() && ring_end == keys.size();)
+    size_t ring_end = test.prefill;
+    while (ring_end < keys.size())
     {
-        const size_t end = std::min(keys.size(), (i / max_insert_rows + 1) * max_insert_rows);
-        const size_t ring_begin = i;
-        if (!insertWithRing(ring_map, i, end, key_at, ring_run_store, ring_emplace_row))
-        {
-            ring_end = i;
+        const size_t ring_begin = ring_end;
+        const size_t end = std::min(keys.size(), (ring_begin / max_insert_rows + 1) * max_insert_rows);
+        if (!insertWithRing(ring_map, ring_end, end, key_at, ring_run_store, ring_emplace_row))
             break;
-        }
-        mid_slice_hand_offs += ring_begin < i && i < end;
-        for (; i < end; ++i)
-        {
-            if (!emplace_row(ring_map, ring_stop, ring_store, i))
-            {
-                ring_end = i;
-                break;
-            }
-        }
+        mid_slice_hand_offs += ring_begin < ring_end && ring_end < end;
+        while (ring_end < end && emplace_row(ring_map, ring_stop, ring_store, ring_end))
+            ++ring_end;
+        if (ring_end < end)
+            break;
     }
 
     EXPECT_EQ(ring_end, sequential_end);
     if (test.refused_row)
         EXPECT_EQ(sequential_end, *test.refused_row);
-    /// Equal keys follow the same probe chain. A later ring slot cannot overtake the earlier row.
+    /// Only the order of rows with the same key must match.
     EXPECT_TRUE(ring_log == sequential_log);
 
     const auto check_cell = [&](const Map & map, const Key & key, const KeyStores & stores)
@@ -196,13 +183,9 @@ void checkRingMatchesSequential(
     else
         EXPECT_EQ(ring_one_by_one, 0uz);
 
+    EXPECT_EQ(mid_slice_hand_offs, test.hands_off_mid_slice ? 1uz : 0uz);
     if (test.hands_off_mid_slice)
-    {
         EXPECT_TRUE(ring_map.isRobinHood());
-        EXPECT_GT(mid_slice_hand_offs, 0uz);
-    }
-    else
-        EXPECT_EQ(mid_slice_hand_offs, 0uz);
 }
 
 }
@@ -233,7 +216,7 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
             distinct_keys, {.cells = 16384, .may_grow = false, .refused_row = 12288});
     }
     {
-        /// At 2^16 cells the map switches to Robin Hood probing during the first slice.
+        /// The first slice fills a 65536-cell bucket enough to switch to Robin Hood probing.
         SCOPED_TRACE("Robin Hood");
         VectorWithMemoryTracking<UInt64> many_keys(200000);
         for (size_t i = 0; i < many_keys.size(); ++i)
@@ -242,7 +225,7 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
             many_keys, {.robin_hood_mode = RobinHoodMode::Always, .hands_off_mid_slice = true});
     }
 
-    /// Cells of 40 bytes, which take a second prefetch.
+    /// Wide cells can cross a cache line and need a second prefetch.
     VectorWithMemoryTracking<UInt256> wide_keys(100000);
     for (size_t i = 0; i < wide_keys.size(); ++i)
         wide_keys[i] = i % 1009 == 0 ? UInt256{} : UInt256{1 + intHash64(i) % 30000, UInt64{i % 3}, UInt64{0}, UInt64{7}};

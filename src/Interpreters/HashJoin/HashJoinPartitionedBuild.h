@@ -15,7 +15,6 @@
 namespace DB::JoinPartitionedBuild
 {
 
-struct SharedBuild;
 struct BuildTask;
 struct PartitionToInsert;
 
@@ -84,7 +83,7 @@ decltype(auto) withLocator(bool keep_blocks, Func && f)
         return f.template operator()<Locator::Row>();
 }
 
-/// Records have no padding. An `ASOF` record carries its time column separately from the key.
+/// Scatter buffers use `bytes` as the record stride. The C++ object can include padding and unused fields.
 template <typename Key, bool asof, Locator locator>
 struct KeyAndRowRef
 {
@@ -158,6 +157,7 @@ struct Plan
 {
     Plan(const HashJoinTable & table, size_t workers, size_t block_count, size_t key_columns, bool keep_blocks);
     void addBlock(UInt32 block_no, size_t rows, size_t source_rows);
+    [[nodiscard]] size_t referencedBlockCount() const { return track_referenced_blocks ? last_block_no - first_block_no + 1 : 0; }
     [[nodiscard]] size_t fixedBytes() const;
     [[nodiscard]] size_t bytesToReserve(size_t available, size_t cell_bytes);
 
@@ -194,22 +194,15 @@ struct InsertBatch
     size_t rows;
 };
 
-struct BufferList
+/// Workers may append to a queue while its writer inserts the previous list.
+struct PartitionQueue
 {
     Buffer * first{};
     Buffer * last{};
     size_t rows{};
-
-    [[nodiscard]] bool empty() const noexcept { return first == nullptr; }
-    void append(Buffer * buffer) noexcept;
-    void freeBefore(SharedBuild & build, Buffer * past_last) noexcept;
-};
-
-/// Workers may append to a queue while its writer inserts the previous list.
-struct PartitionQueue
-{
-    BufferList waiting;
     bool has_writer{};
+
+    void append(Buffer * buffer) noexcept;
 };
 
 /// One lock covers at most 64 queues. Each bit names a partition under this lock.
@@ -251,6 +244,7 @@ struct SharedBuild
     bool tryReserveOutput(size_t bytes) noexcept;
     void releaseOutput(size_t bytes) noexcept;
     [[nodiscard]] size_t freeBuffer(Buffer * buffer) const noexcept;
+    void freeBefore(Buffer *& first, Buffer * past_last) noexcept;
     void finishScattering(size_t blocks_scattered);
     [[nodiscard]] bool hasReadyPartition() const;
     bool waitForMorePartitions();
@@ -273,7 +267,7 @@ struct BuildWorker
     VectorWithMemoryTracking<UInt32> rows_per_partition;
     VectorWithMemoryTracking<char *> cursors;
     VectorWithMemoryTracking<Buffer *> destinations;
-    VectorWithMemoryTracking<PartitionMask> completed_partitions;
+    VectorWithMemoryTracking<PartitionMask> destination_masks;
 
     struct Operations
     {
@@ -310,7 +304,7 @@ struct BuildTask
     size_t arena_slice_limit;
     size_t arena_reservation = 0;
 
-    void checkTimeLimit() const;
+    void checkBeforeInsert() const;
     void addBytes(size_t bytes, bool buffers);
     bool reserveArena(size_t bytes);
     [[nodiscard]] bool exhausted() const;

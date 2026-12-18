@@ -41,7 +41,6 @@ struct InsertKeysArgs
     bool enable_prefetch = false;
     /// The insert adds its count of new keys here, also when it throws: the keys added before the throw stay in the map.
     std::atomic<size_t> & num_keys;
-    /// For a key getter that builds many keys at once (`PreparedJoinKeys`): the skip bytes of the block.
     const UInt8 * skip = nullptr;
     const JoinGrowthStop * growth_stop = nullptr;
 
@@ -55,7 +54,6 @@ struct InsertKeysArgs
 
 /// Emplaces the selected rows in order, skipping NULL keys and rows excluded by the ON mask. Each call to `store` must
 /// finish before the next emplace, which may move cells. Returns whether a NULL key was skipped.
-/// Stops after the first row for which the bucket refuses growth.
 /// Inline the loop so the values that `store` captures from `insertKeys` can stay in registers.
 template <typename Maps, bool row_list, typename Map, typename KeyGetter, typename Store>
 ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const InsertKeysArgs & args, Store && store)
@@ -163,12 +161,8 @@ ALWAYS_INLINE bool emplaceWithPrefetch(Map & map, KeyGetter & key_getter_, const
     return skipped_null_key;
 }
 
-/// Inserts the rows `args.rows` into `map`, and stores each row right after the emplace of its key. The `is_inserted` it returns
-/// comes from these rows only. The result has `capacity_limit_reached` if the insert stopped after a row whose map refused to
-/// grow.
-///
-/// Kept out of line: with the libc++ 23 headers the inliner folds the loop into its caller, which then overlaps fewer of its
-/// independent cache misses with join software prefetch on (TPC-H Q9 1.3x slower at 4 to 16 threads on aarch64).
+/// `is_inserted` covers only this part of the block.
+/// Keep the loop out of line so software prefetch can overlap independent cache misses.
 template <typename Maps, bool row_list, typename Map, typename KeyGetter>
 NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const InsertKeysArgs & args)
 {
@@ -199,13 +193,10 @@ NO_INLINE BuildResult insertKeys(Map & map, KeyGetter & key_getter, const Insert
 
             if constexpr (std::is_same_v<Maps, HashJoin::MapsAsof>)
             {
-                Mapped * time_series_map = &emplace_result.getMapped();
+                auto & time_series = emplace_result.getMapped();
                 if (emplace_result.isInserted())
-                {
-                    time_series_map = new (time_series_map) Mapped();
-                    *time_series_map = createAsofRowRef(asof_type, asof_inequality);
-                }
-                (*time_series_map)->insert(*asof_column, block_no, ind);
+                    time_series = createAsofRowRef(asof_type, asof_inequality);
+                time_series->insert(*asof_column, block_no, ind);
             }
             else if constexpr (std::is_same_v<Maps, HashJoin::MapsOne>)
             {
@@ -255,13 +246,12 @@ template <typename Maps>
 BuildResult HashJoinTable::insert(
     const InsertSettings & settings,
     const InsertRows & rows,
-    size_t stream,
     absl::FunctionRef<void(size_t, bool)> add_bytes,
     absl::FunctionRef<bool(size_t)> reserve_arena)
 {
     /// Rehashing a map invalidates the cell pointers cached by `freezeForProbing`.
     chassert(amac_support == AmacSupport::Unsupported, "insert must not run after freezeForProbing");
-    return dispatchType([&]<Type TYPE>() { return insertTyped<TYPE, Maps>(settings, rows, arena(stream), add_bytes, reserve_arena); });
+    return dispatchType([&]<Type TYPE>() { return insertTyped<TYPE, Maps>(settings, rows, arena(0), add_bytes, reserve_arena); });
 }
 
 template <HashJoin::Type TYPE, typename Maps>
@@ -298,7 +288,7 @@ BuildResult HashJoinTable::insertTyped(
     if constexpr (PreparedKeyGetter<KeyGetter>)
         args.skip = key_getter.skipOrAllSelected(buildRowSkipData(rows.null_map, rows.join_mask, key_getter.skip_buffer));
 
-    /// No other call allocates in `arena` meanwhile. The guard also counts what was allocated before a throw, as the maps do below.
+    /// `StorageJoin` keeps rows inserted before an exception, so charge both arena and buffer growth on every exit.
     const size_t arena_bytes_before = arena.allocatedBytes();
     SCOPE_EXIT({ add_bytes(arena.allocatedBytes() - arena_bytes_before, /*buffers=*/false); });
 
@@ -307,11 +297,10 @@ BuildResult HashJoinTable::insertTyped(
         result.is_inserted = !std::is_same_v<Maps, HashJoin::MapsOne>;
 
     const size_t bytes_before = map.getBufferSizeInBytes();
-    /// `StorageJoin` keeps the rows inserted before an exception.
     SCOPE_EXIT({ add_bytes(map.getBufferSizeInBytes() - bytes_before, /*buffers=*/true); });
     if constexpr (!is_partitioned_fixed_table<Map>)
     {
-        /// In a serial round one writer visits every bucket. Any of them can stop the insert.
+        /// All buckets share one stop flag because the serial loop inserts into the whole map.
         auto & state = bucket_states.front();
         if (rows.selector.size() && !state.prepared)
         {
@@ -382,7 +371,7 @@ BuildResult HashJoinTable::insertTyped(
         }
     }
 
-    /// `emplaceWithPrefetch` takes a key getter that is not trivially copyable by reference, so these counts cover all parts.
+    /// `emplaceWithPrefetch` takes the packed string getter by reference, so its counters cover all parts.
     if constexpr (requires { key_getter.hashed_keys; })
     {
         ProfileEvents::increment(ProfileEvents::JoinPackedStringKeysInline, key_getter.emplaced_keys - key_getter.hashed_keys);

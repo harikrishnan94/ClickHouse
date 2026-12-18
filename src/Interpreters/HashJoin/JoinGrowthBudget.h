@@ -52,8 +52,7 @@ public:
     /// The budget of the next hash table of the join. Call it before the first insert.
     Table & addTable() { return tables.emplace_back(*this); }
 
-    /// The budget reads `total_bytes` throughout the build. Configure it before each round with the partition
-    /// count and that round's worker limit.
+    /// The budget reads `total_bytes` throughout the build. Set the bucket count and worker limit before each two-level round.
     void configure(const std::atomic<size_t> & total_bytes_, size_t cell_size_, size_t buckets_, size_t num_slots_);
 
     /// The threshold of `SpillingHashJoin`, 0 if the join cannot spill. Call it before the first insert.

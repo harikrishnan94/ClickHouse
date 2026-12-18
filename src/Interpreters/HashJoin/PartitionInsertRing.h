@@ -20,24 +20,13 @@ namespace DB::JoinPartitionedBuild
 constexpr size_t insert_ring_min_rows = 256;
 constexpr size_t max_insert_rows = 65'536;
 
-/// The zero key counts toward the fill limit even though it lives outside the cell buffer.
+/// `emplaceIfZero` can increase the size past the fill limit without triggering growth.
 template <typename Map>
 ALWAYS_INLINE size_t roomBeforeGrowth(const Map & map)
 {
     const size_t max_fill = map.getGrower().maxFill();
     return max_fill > map.size() ? max_fill - map.size() : 0;
 }
-
-/// Only `MapsAll` reads the mapped value to append a duplicate row.
-template <typename Cell>
-constexpr size_t ring_read_bytes
-    = std::is_same_v<typename Cell::mapped_type, RowRef> || std::is_same_v<typename Cell::mapped_type, VoidMapped>
-    ? sizeof(typename Cell::key_type)
-    : sizeof(Cell);
-
-/// In a cache-line-aligned buffer, cell offsets within a line are multiples of the GCD of the cell and line sizes.
-template <typename Cell>
-constexpr bool ring_reads_cross_lines = (ring_read_bytes<Cell> > std::gcd(sizeof(Cell), CH_CACHE_LINE_SIZE));
 
 /// Equal keys follow the same probe chain. Advancing one cell per pass preserves their input order.
 template <typename Map, typename KeyAt, typename Store>
@@ -69,7 +58,13 @@ struct PartitionInsertPolicy
 #endif
         /// Locality 3 requests an L1 write prefetch on AArch64.
         __builtin_prefetch(address, 1, 3);
-        if constexpr (ring_reads_cross_lines<Cell>)
+
+        /// Only duplicate rows in `MapsAll` need to read the existing mapped value.
+        constexpr size_t read_bytes
+            = std::is_same_v<typename Cell::mapped_type, RowRefList> ? sizeof(Cell) : sizeof(typename Cell::key_type);
+        /// In a cache-line-aligned buffer, cell offsets within a line are multiples of the GCD of the cell and line sizes.
+        constexpr bool reads_cross_lines = read_bytes > std::gcd(sizeof(Cell), CH_CACHE_LINE_SIZE);
+        if constexpr (reads_cross_lines)
             __builtin_prefetch(address + sizeof(Cell) - 1, 1, 3);
     }
 
@@ -99,7 +94,7 @@ struct PartitionInsertPolicy
         const auto key = key_at(i);
         if (cell->isZero(no_state))
         {
-            map.claimEmptyCell(cell, key, map.hash(key));
+            map.claimEmptyCell(cell, key);
             store(i, cell, true);
             return AmacStepResult::Done;
         }
@@ -115,8 +110,8 @@ struct PartitionInsertPolicy
     }
 };
 
-/// The ring handles fixed-size keys while the map uses linear probing. On success, `i` points to the first unprocessed
-/// row or equals `end`. If the map refuses growth, the row at `i` has already been stored and the function returns false.
+/// On success, `i` equals `end` or points to the first row that needs Robin Hood insertion.
+/// On growth refusal, return `false` with `i` still pointing to the row just stored.
 template <typename Map, typename KeyAt, typename Store, typename EmplaceRow>
 ALWAYS_INLINE bool insertWithRing(Map & map, size_t & i, size_t end, const KeyAt & key_at, const Store & store, EmplaceRow && emplace_row)
 {

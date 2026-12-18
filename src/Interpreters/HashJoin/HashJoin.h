@@ -82,7 +82,6 @@ constexpr size_t BITS_FOR_BUCKET_SERIAL = 0;
 
 constexpr size_t NUM_HASH_TABLE_BUCKETS = 1ull << DEFAULT_BITS_FOR_BUCKET;
 
-/// The layout selects the maps and the number of streams that may fill them.
 struct HashJoinBuildLayout
 {
     bool two_level;
@@ -125,7 +124,6 @@ public:
     }
 };
 
-/// The insertion ring probes cells directly while the bucket has room for the whole batch.
 template <typename Table>
 class JoinBucket : public Table
 {
@@ -138,10 +136,9 @@ public:
 
     /// Claim empty cells only for fixed-size keys under linear probing.
     /// The caller must keep the map within `maxFill`.
-    ALWAYS_INLINE void claimEmptyCell(typename Table::cell_type * cell, const typename Table::key_type & key, size_t hash_value)
+    ALWAYS_INLINE void claimEmptyCell(typename Table::cell_type * cell, const typename Table::key_type & key)
     {
         new (cell) typename Table::cell_type(key, *this);
-        cell->setHash(hash_value);
         ++this->m_size;
     }
 };
@@ -149,14 +146,11 @@ public:
 template <typename... Args>
 using JoinMapBucket = JoinBucket<HashMapTable<Args...>>;
 
-template <typename... Args>
-using JoinSetBucket = JoinBucket<HashSetTable<Args...>>;
-
 struct BuildResult
 {
     bool is_inserted = false;
     bool all_values_unique = true;
-    /// A bucket reached its fill limit or the spill budget refused arena growth.
+    /// A bucket exceeded its fill limit or the worker could not reserve arena growth.
     bool capacity_limit_reached = false;
 };
 
@@ -195,10 +189,10 @@ struct BuildResult
   * Implementation:
   *
   * 1. Build hash table in memory from "right" table.
-  * The map stores one row per key for `ANY` and a list of rows per key for `ALL`.
+  * `MapsOne` stores one row per key. `MapsAll` stores every matching row.
   *
-  * A parallel build scatters rows by the bucket of the two-level table. One worker at a time
-  * inserts into a bucket. A serial build inserts into the map directly.
+  * Parallel workers scatter rows into two-level buckets. Only one worker writes each bucket at a time.
+  * A single worker inserts directly for fixed maps or when scatter buffers do not fit.
   *
   * 2. Process "left" table and join corresponding rows from "right" table by lookups in the map.
   * This is done in joinBlock methods.
@@ -589,7 +583,13 @@ public:
     template <typename Key, typename Mapped, typename Hash>
     using JoinTwoLevelHashMap = std::conditional_t<
         std::is_same_v<Mapped, VoidMapped>,
-        TwoLevelHashSet<Key, Hash, JoinTwoLevelHashTableGrower, HashTableAllocator, DEFAULT_BITS_FOR_BUCKET, JoinSetBucket>,
+        TwoLevelHashTable<
+            Key,
+            HashTableCell<Key, Hash>,
+            Hash,
+            JoinTwoLevelHashTableGrower,
+            HashTableAllocator,
+            JoinBucket<HashSet<Key, Hash, JoinTwoLevelHashTableGrower>>>,
         TwoLevelHashMap<Key, Mapped, Hash, JoinTwoLevelHashTableGrower, HashTableAllocator, JoinMapBucket>>;
 
     template <typename Key, typename Mapped>
@@ -815,9 +815,8 @@ public:
         /// below, and the bytes of the blocks that `HashJoin::takeStoredBlock` took until they are released.
         JoinSpillBudgetPtr budget = std::make_shared<JoinSpillBudget>(JoinSpillBudget::unlimited);
 
-        /// A round reserves table growth and masks for merged nulls and unmatched rows. Checked rounds also
-        /// reserve arena growth. The unused bytes return to the budget at close. The used flags stay charged
-        /// to `flag_bytes` until the maps are released.
+        /// Unused table, arena and mask reservations return to the budget when the round closes.
+        /// Used flags stay charged to `flag_bytes` until the maps are released.
         std::atomic<size_t> table_reserve = 0;
         std::atomic<size_t> arena_reserve = 0;
         std::atomic<size_t> merged_null_map_reserve = 0;
@@ -1109,9 +1108,8 @@ private:
     /// their null maps into a new column of one byte per row. No stored column holds it, and the store of the block does not count it.
     /// The constructor keeps it in `merges_key_null_maps`.
     bool mergesKeyNullMaps(const Names & key_names_right) const;
-    /// Insert a stored block using arena zero. When `inserted_by_partitions` is set, the workers have already
-    /// inserted the rows. In either case, record used flags and unmatched rows for `stream`.
-    /// An unreferenced block can be dropped. A partially inserted block must be replayed whole after spill.
+    /// If `inserted_by_partitions` has a value, workers have already inserted the rows.
+    /// Both paths record used flags and unmatched rows for `stream`. Replay a partial block in full after spill.
     BlockState
     insertStoredBlock(const WaitingBlock & waiting, size_t stream, BuildRound & round, std::optional<bool> inserted_by_partitions = {});
     /// Whether the stored blocks must shrink, with `total_bytes_in_join` in the join.
@@ -1218,14 +1216,13 @@ private:
     /// Moves the blocks of `round` from index `from` on back to the waiting blocks of their streams, in the order they came,
     /// and counts them as waiting again. Call when a round throws, while no other worker inserts its blocks.
     void giveBackBlocks(BuildRound & round, size_t from);
-    /// Sizes the tables under the exclusive lock of `DelayedBuild`. A nonempty checked round needs room for its plan in the
-    /// spill budget and query memory, and workload approval when applicable.
-    /// An unchecked round charges tables, flags and null maps up front. Inserts account for arena growth afterwards.
-    /// Checked buckets may grow when the round leaves them unsized to check `max_bytes_in_join`. On refusal, sets
-    /// `DelayedBuild::round_refused` and returns false before insertion. A planning exception returns the blocks to their streams.
+    /// Plan under the exclusive lock of `DelayedBuild`. Checked rounds reserve table and arena growth
+    /// against the spill budget, available query memory and any workload limit. Unchecked rounds charge
+    /// arena growth after insertion. Refusal sets `DelayedBuild::round_refused` before any insert.
+    /// A planning exception returns the blocks to their streams.
     bool openRound(BuildRound & round, bool checked, bool refusal_frees_memory = true);
-    /// Each caller takes a worker slot and its arena. Only one caller inserts if scatter has no workspace.
-    /// On failure the serial worker returns untouched blocks. Scattered blocks stay available for replay.
+    /// If the largest whole block cannot fit in the scatter workspace, one worker inserts directly.
+    /// On exception, that worker returns the untouched blocks to their streams.
     void insertRoundBlocks(BuildRound & round, size_t stream);
     void buildPartitions(BuildRound & round, size_t worker);
     void finishPartitionedBlocks(BuildRound & round);

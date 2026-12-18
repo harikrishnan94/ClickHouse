@@ -3,7 +3,6 @@
 #include <base/scope_guard.h>
 #include <Common/AllocatorWithMemoryTracking.h>
 #include <Common/Exception.h>
-#include <Common/PODArray_fwd.h>
 
 #include <algorithm>
 #include <bit>
@@ -28,12 +27,12 @@ struct PartitionToInsert
 {
     SharedBuild & build;
     size_t index;
-    BufferList buffers;
+    Buffer * first;
 
-    PartitionToInsert(SharedBuild & build_, size_t index_, BufferList buffers_) noexcept
+    PartitionToInsert(SharedBuild & build_, size_t index_, Buffer * first_) noexcept
         : build(build_)
         , index(index_)
-        , buffers(buffers_)
+        , first(first_)
     {
     }
     PartitionToInsert(const PartitionToInsert &) = delete;
@@ -63,12 +62,12 @@ BuildResult BuildWorker::run(const BuildTask & task, Operations & operations)
 
             if (auto partition = takeReadyPartition())
             {
-                while (!partition->buffers.empty() && !build.stopped())
+                while (partition->first && !build.stopped())
                 {
                     const auto batch = partition->frontBatch();
                     if (!operations.insert(batch) || (task.settings.check_spill_budget && task.exhausted()))
                         return {.capacity_limit_reached = true};
-                    partition->buffers.freeBefore(build, batch.past_last);
+                    build.freeBefore(partition->first, batch.past_last);
                 }
             }
             else if (input)
@@ -141,7 +140,7 @@ void BuildWorker::allocateDestinations(InputBatch & batch)
         batch.reserved_output_bytes -= bytes;
         destinations[partition] = buffer;
         cursors[partition] = buffer->data();
-        completed_partitions[build.lockFor(partition)] |= build.bitFor(partition);
+        destination_masks[build.lockFor(partition)] |= build.bitFor(partition);
     }
 }
 
@@ -161,11 +160,11 @@ void SharedBuild::updateReadyBits(size_t partition) noexcept
 
     queues_under_lock.ready &= ~bit;
     queues_under_lock.ready_for_full_batch &= ~bit;
-    if (queue.has_writer || queue.waiting.empty())
+    if (queue.has_writer || !queue.first)
         return;
 
     queues_under_lock.ready |= bit;
-    if (queue.waiting.rows >= preferred_insert_rows)
+    if (queue.rows >= preferred_insert_rows)
         queues_under_lock.ready_for_full_batch |= bit;
 }
 
@@ -195,7 +194,7 @@ void BuildWorker::publishDestinations()
     for (size_t offset = 0; offset < build.queue_lock_count; ++offset)
     {
         const size_t lock_index = (worker_index + offset) % build.queue_lock_count;
-        PartitionMask partitions = completed_partitions[lock_index];
+        PartitionMask partitions = destination_masks[lock_index];
         if (!partitions)
             continue;
 
@@ -203,11 +202,11 @@ void BuildWorker::publishDestinations()
         while (partitions)
         {
             const size_t partition = build.firstPartition(lock_index, partitions);
-            build.queues[partition].waiting.append(std::exchange(destinations[partition], nullptr));
+            build.queues[partition].append(std::exchange(destinations[partition], nullptr));
             build.updateReadyBits(partition);
             partitions &= partitions - 1;
         }
-        completed_partitions[lock_index] = 0;
+        destination_masks[lock_index] = 0;
         build.publishStatusAndUnlock(lock_index, lock);
     }
 }
@@ -218,7 +217,7 @@ std::optional<size_t> BuildWorker::chooseQueueLock() const
     std::optional<size_t> first_preferred;
     std::optional<size_t> first_available;
 
-    /// Prefer a full batch. Among equal batches, prefer this worker's partitions.
+    /// Prefer full batches. Break ties by worker index so workers try different locks.
     for (size_t offset = 0; offset < build.queue_lock_count; ++offset)
     {
         const size_t lock_index = (start_search_at + offset) % build.queue_lock_count;
@@ -262,21 +261,21 @@ std::optional<PartitionToInsert> BuildWorker::takeReadyPartition()
 
     const size_t partition = build.firstPartition(*chosen, ready);
     auto & queue = build.queues[partition];
-    queue.has_writer = true;
-    BufferList buffers = std::exchange(queue.waiting, {});
+    Buffer * first = queue.first;
+    queue = {.has_writer = true};
     build.updateReadyBits(partition);
     start_search_at = (*chosen + 1) % build.queue_lock_count;
     build.publishStatusAndUnlock(*chosen, lock);
 
-    return std::optional<PartitionToInsert>(std::in_place, build, partition, buffers);
+    return std::optional<PartitionToInsert>(std::in_place, build, partition, first);
 }
 
 PartitionToInsert::~PartitionToInsert()
 {
-    if (!buffers.empty())
+    if (first)
     {
         build.stop();
-        buffers.freeBefore(build, nullptr);
+        build.freeBefore(first, nullptr);
         return;
     }
     if (build.stopped())
@@ -362,9 +361,8 @@ void SharedBuild::stop() noexcept
     wakeup.notify();
 }
 
-void BufferList::append(Buffer * buffer) noexcept
+void PartitionQueue::append(Buffer * buffer) noexcept
 {
-    buffer->next = nullptr;
     if (last)
         last->next = buffer;
     else
@@ -373,33 +371,30 @@ void BufferList::append(Buffer * buffer) noexcept
     rows += buffer->row_count;
 }
 
-void BufferList::freeBefore(SharedBuild & build, Buffer * past_last) noexcept
+void SharedBuild::freeBefore(Buffer *& first, Buffer * past_last) noexcept
 {
     size_t freed_bytes = 0;
     while (first != past_last)
     {
         Buffer * buffer = first;
         first = buffer->next;
-        rows -= buffer->row_count;
-        freed_bytes += build.freeBuffer(buffer);
+        freed_bytes += freeBuffer(buffer);
     }
-    if (!first)
-        last = nullptr;
-    build.releaseOutput(freed_bytes);
+    releaseOutput(freed_bytes);
 }
 
 InsertBatch PartitionToInsert::frontBatch() const noexcept
 {
-    chassert(!buffers.empty());
+    chassert(first);
     size_t batch_rows = 0;
-    Buffer * past_last = buffers.first;
+    Buffer * past_last = first;
     do
     {
         batch_rows += past_last->row_count;
         past_last = past_last->next;
     } while (past_last && batch_rows < build.preferred_insert_rows);
 
-    return {index, buffers.first, past_last, batch_rows};
+    return {index, first, past_last, batch_rows};
 }
 
 size_t SharedBuild::freeBuffer(Buffer * buffer) const noexcept
@@ -519,7 +514,7 @@ size_t Plan::fixedBytes() const
     const size_t per_partition = sizeof(UInt32) + sizeof(char *) + sizeof(Buffer *);
     const size_t per_worker = NUM_HASH_TABLE_BUCKETS * per_partition + queue_lock_count * sizeof(PartitionMask);
     const size_t queues = NUM_HASH_TABLE_BUCKETS * sizeof(PartitionQueue) + queue_lock_count * (sizeof(QueueLock) + sizeof(std::atomic<unsigned>));
-    const size_t marks = track_referenced_blocks ? (last_block_no - first_block_no + 1) * sizeof(UInt8) : 0;
+    const size_t marks = referencedBlockCount() * sizeof(UInt8);
     const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks + queues + worker_count * per_worker;
     const size_t retained = std::min(total_retained_bytes, JoinSpillBudget::mul(worker_count, retained_bytes_per_worker));
     const size_t scratch = JoinSpillBudget::add(retained, JoinSpillBudget::mul(worker_count, temporary_bytes_per_worker));
@@ -572,7 +567,7 @@ SharedBuild::SharedBuild(const Plan & plan, size_t reserved_bytes, const std::at
     , queue_locks(queue_lock_count)
     , queue_status(queue_lock_count)
     , first_block_no(plan.first_block_no)
-    , referenced_blocks(plan.track_referenced_blocks ? plan.last_block_no - plan.first_block_no + 1 : 0)
+    , referenced_blocks(plan.referencedBlockCount())
     , unpublished_blocks(plan.block_count)
     , available_output_bytes(output_capacity)
     , cancelled(cancelled_)
@@ -584,7 +579,7 @@ SharedBuild::SharedBuild(const Plan & plan, size_t reserved_bytes, const std::at
 SharedBuild::~SharedBuild()
 {
     for (auto & queue : queues)
-        queue.waiting.freeBefore(*this, nullptr);
+        freeBefore(queue.first, nullptr);
     chassert(available_output_bytes.load() == output_capacity);
 }
 
@@ -595,7 +590,7 @@ BuildWorker::BuildWorker(SharedBuild & build_, size_t worker_index_)
     , rows_per_partition(NUM_HASH_TABLE_BUCKETS)
     , cursors(NUM_HASH_TABLE_BUCKETS)
     , destinations(NUM_HASH_TABLE_BUCKETS)
-    , completed_partitions(build.queue_lock_count)
+    , destination_masks(build.queue_lock_count)
 {
 }
 

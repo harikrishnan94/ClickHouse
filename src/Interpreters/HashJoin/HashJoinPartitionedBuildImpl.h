@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 #include <ranges>
+#include <type_traits>
 
 namespace ProfileEvents
 {
@@ -26,7 +27,7 @@ namespace DB::JoinPartitionedBuild
 namespace detail
 {
 
-/// `packFixedBatchRange` resizes its output. This batch already owns storage for all its blocks.
+/// The caller zeroes this slice of the batch buffer. `packFixedBatchRange` would resize the whole buffer.
 template <typename Key>
 void packRange(const ColumnRawPtrs & columns, const Sizes & sizes, size_t begin, size_t end, Key * destination)
 {
@@ -140,7 +141,7 @@ void prepareAndCount(
         }
         else
         {
-            auto packed_sizes = sizes;
+            std::conditional_t<asof, Sizes, const Sizes &> packed_sizes = sizes;
             if constexpr (asof)
                 packed_sizes.pop_back();
             if (KeyGetter::usePreparedKeys(packed_sizes))
@@ -171,86 +172,7 @@ void prepareAndCount(
     }
 }
 
-template <HashJoin::Type type, typename Maps, Locator locator>
-void scatterBlocks(BuildWorker & worker, const BuildTask & task, const JoinMapOf<type, Maps> & map, InputBatch & batch)
-{
-    using TwoLevelMap = JoinMapOf<type, Maps>;
-    using Key = typename TwoLevelMap::key_type;
-    using KeyGetter = typename KeyGetterForType<type, JoinMapOf<type, Maps>>::Type;
-    constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
-    constexpr bool string_key = std::is_same_v<Key, std::string_view>;
-    using Record = KeyAndRowRef<Key, asof, locator>;
-
-    using Source = BlockKeys<KeyGetter, Key>;
-    VectorWithMemoryTracking<Source> sources(batch.blocks.size());
-    PODArray<UInt16> partition_ids(batch.rows);
-    PODArray<size_t> saved_hashes;
-    PaddedPODArray<Key> prepared_keys;
-    if constexpr (string_key)
-        saved_hashes.resize_exact(batch.rows);
-    if constexpr (Source::prepared)
-        prepared_keys.resize_exact(batch.source_rows);
-
-    /// When `ASOF` skips null timestamps, keys use source rows and partition IDs use selector positions.
-    auto * counts = worker.rows_per_partition.data();
-    std::fill_n(counts, NUM_HASH_TABLE_BUCKETS, 0);
-    size_t selected = 0;
-    [[maybe_unused]] size_t source_rows = 0;
-    auto blocks_and_keys = std::views::zip(batch.blocks, sources);
-    for (auto && [block, source] : blocks_and_keys)
-    {
-        task.checkTimeLimit();
-        source.partitions = partition_ids.data() + selected;
-        if constexpr (string_key)
-            source.hashes = saved_hashes.data() + selected;
-        if constexpr (Source::prepared)
-            source.keys = prepared_keys.data() + source_rows;
-        prepareAndCount<asof>(task, map, block, source, counts);
-        selected += block.selector.size();
-        source_rows += block.join_masks.front().getSize();
-    }
-
-    worker.allocateDestinations(batch);
-
-    Arena & arena = task.table.arena(task.worker);
-    auto * cursors = worker.cursors.data();
-    for (auto && [block, source] : blocks_and_keys)
-    {
-        const auto & selector = block.selector;
-        const size_t rows = selector.size();
-        const auto & partitions = source.partitions;
-        [[maybe_unused]] const auto * hashes = source.hashes;
-
-        const UInt32 block_no = block.block_no;
-        const auto write_row = [&](size_t position, size_t row) ALWAYS_INLINE
-        {
-            auto & cursor = cursors[partitions[position]];
-            Record record{.key = source.keyAt(row, arena), .row = RowRef(block_no, row)};
-            if constexpr (string_key)
-                record.hash = hashes[position];
-            if constexpr (asof)
-                record.asof_column = source.asof_column;
-            record.write(cursor);
-            cursor += Record::bytes;
-        };
-        if (source.all_rows)
-        {
-            const size_t first = selector.getRange().first;
-            for (size_t i = 0; i < rows; ++i)
-                write_row(i, first + i);
-        }
-        else
-        {
-            for (size_t i = 0; i < rows; ++i)
-                if (partitions[i] != skip_partition)
-                    write_row(i, selector[i]);
-        }
-    }
-
-    worker.publishDestinations();
-}
-
-/// Different partitions can mark the same block concurrently. They all store 1.
+/// Different partitions can mark the same block concurrently.
 ALWAYS_INLINE inline void markBlockReferenced(UInt8 * flags, UInt32 index)
 {
     std::atomic_ref<UInt8> flag(flags[index]);
@@ -386,7 +308,9 @@ struct BatchOperations final : BuildWorker::Operations
 {
     using TwoLevelMap = JoinMapOf<type, Maps>;
     using Map = typename TwoLevelMap::Impl;
-    using Record = KeyAndRowRef<typename TwoLevelMap::key_type, std::is_same_v<Maps, HashJoin::MapsAsof>, locator>;
+    using Key = typename TwoLevelMap::key_type;
+    static constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
+    using Record = KeyAndRowRef<Key, asof, locator>;
 
     BuildTask & task;
     TwoLevelMap & table;
@@ -403,10 +327,77 @@ struct BatchOperations final : BuildWorker::Operations
 
     void scatter(BuildWorker & worker, InputBatch & batch) override
     {
-        scatterBlocks<type, Maps, locator>(worker, task, table, batch);
+        using KeyGetter = typename KeyGetterForType<type, TwoLevelMap>::Type;
+        using Source = BlockKeys<KeyGetter, Key>;
+        VectorWithMemoryTracking<Source> sources(batch.blocks.size());
+        PODArray<UInt16> partition_ids(batch.rows);
+        PODArray<size_t> saved_hashes;
+        PaddedPODArray<Key> prepared_keys;
+        if constexpr (Record::string_key)
+            saved_hashes.resize_exact(batch.rows);
+        if constexpr (Source::prepared)
+            prepared_keys.resize_exact(batch.source_rows);
+
+        auto * partition_counts = worker.rows_per_partition.data();
+        std::fill_n(partition_counts, NUM_HASH_TABLE_BUCKETS, 0);
+
+        /// When `ASOF` skips null timestamps, keys use source rows and partition IDs use selector positions.
+        size_t selected = 0;
+        [[maybe_unused]] size_t source_rows = 0;
+        auto blocks_and_keys = std::views::zip(batch.blocks, sources);
+        for (auto && [block, source] : blocks_and_keys)
+        {
+            task.checkBeforeInsert();
+            source.partitions = partition_ids.data() + selected;
+            if constexpr (Record::string_key)
+                source.hashes = saved_hashes.data() + selected;
+            if constexpr (Source::prepared)
+                source.keys = prepared_keys.data() + source_rows;
+            prepareAndCount<asof>(task, table, block, source, partition_counts);
+            selected += block.selector.size();
+            source_rows += block.join_masks.front().getSize();
+        }
+
+        worker.allocateDestinations(batch);
+
+        auto * cursors = worker.cursors.data();
+        for (auto && [block, source] : blocks_and_keys)
+        {
+            const auto & selector = block.selector;
+            const size_t rows = selector.size();
+            const auto & partitions = source.partitions;
+            [[maybe_unused]] const auto * hashes = source.hashes;
+
+            const UInt32 block_no = block.block_no;
+            const auto write_row = [&](size_t position, size_t row) ALWAYS_INLINE
+            {
+                auto & cursor = cursors[partitions[position]];
+                Record record{.key = source.keyAt(row, arena), .row = RowRef(block_no, row)};
+                if constexpr (Record::string_key)
+                    record.hash = hashes[position];
+                if constexpr (asof)
+                    record.asof_column = source.asof_column;
+                record.write(cursor);
+                cursor += Record::bytes;
+            };
+            if (source.all_rows)
+            {
+                const size_t first = selector.getRange().first;
+                for (size_t i = 0; i < rows; ++i)
+                    write_row(i, first + i);
+            }
+            else
+            {
+                for (size_t i = 0; i < rows; ++i)
+                    if (partitions[i] != skip_partition)
+                        write_row(i, selector[i]);
+            }
+        }
+
+        worker.publishDestinations();
     }
 
-    /// Return the prefix that fits the worker's arena reservation, or zero on refusal.
+    /// Zero means the worker could not reserve space for even the first row.
     size_t reserveRows(const char * data, size_t rows) const
     {
         if constexpr (Record::string_key || std::is_same_v<Maps, HashJoin::MapsAll>)
@@ -434,7 +425,7 @@ struct BatchOperations final : BuildWorker::Operations
 
     bool insert(const InsertBatch & batch) override
     {
-        task.checkTimeLimit();
+        task.checkBeforeInsert();
         const size_t partition = batch.partition;
         Map & map = table.impls[partition];
         /// Charge the initial resize and later growth, even on a refusal or exception.
@@ -494,7 +485,7 @@ BuildResult BuildTask::runTyped()
     auto & map = HashJoinTable::typedMap<type, Maps>(table);
     BuildWorker build_worker(build, worker);
 
-    /// Prefetch when the worker's estimated share of buckets exceeds 80% of L2.
+    /// Estimate a worker's cache footprint from this bucket's size and its share of the buckets.
     const size_t partitions_per_worker = (NUM_HASH_TABLE_BUCKETS + build.worker_count - 1) / build.worker_count;
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
     Operations operations(*this, map, prefetch_threshold);

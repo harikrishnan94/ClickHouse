@@ -261,8 +261,8 @@ public:
     template <typename Maps>
     bool holds() const { return std::holds_alternative<Maps>(maps); }
 
-    /// The arena of build stream `stream`. No other call may use it at the same time.
-    Arena & arena(size_t stream) { return *arenas[stream]; }
+    /// Only one worker may use an arena at a time.
+    Arena & arena(size_t worker) { return *arenas[worker]; }
     size_t arenaBytes() const;
     /// Sets the size up to which the arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
     void setArenaChunkBytes(size_t bytes);
@@ -291,22 +291,18 @@ public:
         ASOFJoinInequality asof_inequality;
     };
 
-    /// Inserts `rows` in order. No other insert into the table runs meanwhile. Keys and row lists go to the arena of build
-    /// stream `stream`. Calls `add_bytes(bytes, true)` after the insert with the growth of the buffers of the maps, the size
-    /// that a map takes at its first insert of the round included, also when it throws, and `add_bytes(bytes, false)` with
-    /// the growth of the arena. In checked rounds, `reserve_arena` must cover cumulative arena growth, including the selected
-    /// strings. On refusal, `insert` retries with fewer rows and stops before the first row that cannot fit. If a map cannot
-    /// grow, it stops after the row that exceeds the fill limit. Both stops set `BuildResult::capacity_limit_reached`.
-    /// Defined in `InsertKeys.h` and instantiated in `InsertKeysMaps*.cpp`, one file per map.
+    /// Insert in selector order with exclusive access to the table and arena zero.
+    /// Even on exception, `add_bytes` reports buffer growth including initial sizing with `true` and arena growth with `false`.
+    /// Checked rounds reserve cumulative arena growth through `reserve_arena`. If one row cannot fit, stop before it.
+    /// A bucket that refuses growth keeps the row that crossed its fill limit. Both stops set `BuildResult::capacity_limit_reached`.
     template <typename Maps>
     BuildResult insert(
         const InsertSettings & settings,
         const InsertRows & rows,
-        size_t stream,
         absl::FunctionRef<void(size_t, bool)> add_bytes,
         absl::FunctionRef<bool(size_t)> reserve_arena);
 
-    /// Set the size while no inserts run. Each bucket's first writer allocates its buffer.
+    /// Set the size before insertion. Each bucket's first writer applies it.
     void setRoundBucketSize(size_t cells, bool robin_hood, bool may_grow)
     {
         round_cells = cells;
@@ -619,9 +615,7 @@ private:
     JoinKeyRange key_range;
     Sizes key_sizes;
     HashJoin::MapsVariant maps;
-    /// One arena per build stream, for the strings of string keys and the nodes of the row ref lists. `Arena` is unsynchronized,
-    /// and calls of one stream never overlap. Neither kind of allocation needs contiguity or rollback, so a key and its list can
-    /// be in different arenas. The arenas are behind pointers so that `releaseArenas` can move them out and free them alone.
+    /// A worker may append to a list whose key another worker copied. Both arenas live until `releaseArenas` transfers ownership.
     std::vector<std::unique_ptr<Arena>> arenas;
     /// `Arena` frees chunks recursively. The minimum chunk size limits recursion depth in unchecked rounds.
     static constexpr size_t initial_arena_chunk_bytes = 4096;

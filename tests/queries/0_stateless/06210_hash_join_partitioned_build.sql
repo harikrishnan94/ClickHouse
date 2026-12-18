@@ -12,7 +12,7 @@ ALL INNER JOIN
     FROM numbers_mt(262144)
 ) AS r ON l.k = r.k;
 
-SELECT 'Unmatched rows with a filtered NULL key appear once';
+SELECT 'A full join keeps filtered rows and rows with null keys';
 SELECT count(), count(l.k), countIf(isNull(l.k)), countIf(isNull(r.v))
 FROM (SELECT number AS k FROM numbers(32769)) AS l
 ALL FULL JOIN
@@ -41,10 +41,11 @@ ASOF LEFT JOIN
     FROM numbers_mt(131072)
 ) AS r ON l.k = r.k AND l.b = r.b AND l.t >= r.t;
 
-SELECT 'Only the first clause matches';
+SELECT 'Each half matches a different join clause';
 SELECT count(), sum(l.k)
 FROM (SELECT number AS k, number + 1 AS b FROM numbers(1024)) AS l
 LEFT SEMI JOIN
 (
-    SELECT number % 4096 AS k, number + 8192 AS b FROM numbers_mt(131072)
+    SELECT number % 4096 + 512 AS k, if(number < 512, number + 1, number + 8192) AS b
+    FROM numbers_mt(131072)
 ) AS r ON l.k = r.k OR l.b = r.b;
