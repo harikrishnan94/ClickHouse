@@ -142,8 +142,7 @@ bool useZeroCopyApproach(const Block & from_block)
         > threshold;
 }
 
-/// Reserve enough cells for the estimated keys at this fill. The gap to `HashJoinTable::round_max_fill_percent`
-/// leaves room for errors in the sketch.
+/// Aim below the bucket fill limit to leave room for errors in the sketch.
 constexpr double round_target_fill = 0.53;
 /// The same for a bucket in the Robin Hood mode, whose limit is 0.9.
 constexpr double robin_hood_round_target_fill = 0.8;
@@ -483,15 +482,14 @@ struct HashJoin::DelayedBuild
     /// Set while a build stream runs a repeated round, or `HashJoin::tryFreeByEarlyRound` runs one from outside any build
     /// stream. Cleared under `round_mutex`.
     std::atomic<bool> round_running = false;
-    /// Guards `published_round`, `published_rounds` and `BuildRound::helpers`. The stream that runs a repeated round waits on
-    /// `round_cv` for its helpers to leave, and the helpers wait on it for the next round or for the end of the rounds, see
-    /// `helpRepeatedRounds`.
+    /// Guards `published_round`, `published_steps` and `BuildRound::helpers`.
+    /// The stream running the round waits for its helpers to leave before publishing the next step.
     std::mutex round_mutex;
     std::condition_variable round_cv;
     /// The repeated round that the other build streams help, see `maybeRunRepeatedRound`.
     BuildRound * published_round = nullptr;
-    /// The repeated rounds published so far, so that a stream helps each of them once.
-    size_t published_rounds = 0;
+    /// A round can publish several steps. Each stream helps at most once per step.
+    size_t published_steps = 0;
     /// The build streams whose right input has ended, see `onBuildStreamInputFinished`.
     std::atomic<size_t> finished_streams = 0;
     /// From the build step that opens the last round to the one that closes it.
@@ -601,7 +599,7 @@ struct HashJoin::BuildRound
 
     /// The blocks of the first stream first, the blocks of a stream in the order they came.
     VectorWithMemoryTracking<RoundBlock> blocks;
-    /// The calls of `insertRoundBlocks` so far. Only the first `max_workers` of them insert.
+    /// Only the first `max_workers` calls to `insertRoundBlocks` participate in each step.
     std::atomic<size_t> workers = 0;
     size_t max_workers = 1;
     /// The streams that help a repeated round, guarded by `DelayedBuild::round_mutex`.
@@ -615,7 +613,6 @@ struct HashJoin::BuildRound
     std::atomic<bool> stop = false;
     /// For the time limit of the query, checked before each block, and for the workload of `reserved_growth`.
     QueryStatusPtr query_status;
-    /// Outstanding workload reservation for this round.
     size_t reserved_growth = 0;
     /// Arena growth must leave room for the other workers' planned allocations, including tables they have yet to allocate.
     std::mutex arena_growth_mutex;
@@ -643,7 +640,7 @@ struct HashJoin::BuildRound
             scatter_budget->release(bytes);
     }
 
-    bool nextClause(const DelayedBuild & state, size_t clauses)
+    bool startNextStep(const DelayedBuild & state, size_t clauses)
     {
         if (!scatter || stopped(state))
             return false;
@@ -658,26 +655,6 @@ struct HashJoin::BuildRound
         workers.store(0, std::memory_order_relaxed);
         scatter->startStep();
         return true;
-    }
-
-    void checkBeforeInsert() const
-    {
-        if (query_status)
-            query_status->checkTimeLimit();
-        fiu_do_on(FailPoints::hash_join_throw_before_round_block_insert, {
-            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before inserting a block in a hash join round");
-        });
-    }
-
-    HashJoinTable::InsertSettings insertSettings(const HashJoin & join) const
-    {
-        return {
-            .any_take_last_row = join.anyTakeLastRow(),
-            .enable_software_prefetch = join.enableSoftwarePrefetch(),
-            .must_keep_right_blocks = join.mustKeepRightBlocks(),
-            .check_spill_budget = checked,
-            .asof_type = join.getAsofType(),
-            .asof_inequality = join.getAsofInequality()};
     }
 
     /// A refused or throwing workload reservation must leave the spill budget unchanged.
@@ -1865,15 +1842,13 @@ HashJoin::BlockState HashJoin::finishStoredBlock(const WaitingBlock & waiting, s
         auto & h = build_stream.nullmaps.emplace_back(stored_columns, null_map_holder);
         if (merges_key_null_maps)
         {
-            /// The round acquired this map with its plan, whether it checks the spill budget or not, see `openRound`.
             h.budget_bytes = h.allocatedBytes();
             data->addPooledBytes(data->nullmaps_allocated_size, data->merged_null_map_reserve, h.budget_bytes);
         }
         else
         {
-            /// The map of one `Nullable` key is the map of a stored column, which the block counts, or of a key column that
-            /// the store counted in the waiting bytes of the block. The round releases those after the insert, so it does not
-            /// plan for the map.
+            /// A single `Nullable` key shares its null map with the input. Only a map absent from
+            /// the stored block needs a separate spill charge when the waiting columns go away.
             data->addChargedBytes(data->nullmaps_allocated_size, h.allocatedBytes());
             if (!containsNullMap(stored_columns->columns, h.column.get()))
             {
@@ -1906,39 +1881,6 @@ HashJoin::BlockState HashJoin::finishStoredBlock(const WaitingBlock & waiting, s
         }
     }
     return inserted ? BlockState::Kept : BlockState::Unreferenced;
-}
-
-bool HashJoin::reserveArenaBytes(BuildRound & round, size_t & reserved, size_t bytes)
-{
-    if (bytes <= reserved)
-        return true;
-    /// Leave the pool untouched if the budget refuses the rest of the request.
-    std::lock_guard lock(round.arena_growth_mutex);
-    const size_t needed = bytes - reserved;
-    const size_t pooled = std::min(needed, data->arena_reserve.load(std::memory_order_relaxed));
-    const size_t extra = needed - pooled;
-    if (extra)
-    {
-        /// The workload already holds the table plan. Asking it for growth here would count
-        /// allocated buckets twice, once in the plan and once in the query tracker.
-        if (extra > round.extra_growth
-            || tryAcquireForSpill(*data->budget, extra, /*bytes_to_keep_free=*/0, extra) != SpillAcquireResult::Acquired)
-            return false;
-        round.extra_growth -= extra;
-    }
-    data->arena_reserve.fetch_sub(pooled, std::memory_order_relaxed);
-    reserved = bytes;
-    return true;
-}
-
-void HashJoin::settleArenaBytes(size_t reserved, size_t grown)
-{
-    if (reserved > grown)
-        data->arena_reserve.fetch_add(reserved - grown, std::memory_order_relaxed);
-    if (const size_t charged = std::min(grown, reserved))
-        data->addChargedBytes(data->bucket_bytes, charged);
-    if (grown > reserved)
-        data->addPooledBytes(data->bucket_bytes, data->arena_reserve, grown - reserved);
 }
 
 void HashJoin::dropStoredBlock(BuildStreamData & build_stream, StoredBlocksList::iterator stored, bool joined)
@@ -3457,8 +3399,7 @@ HashJoin::RoundPlan HashJoin::planRound(size_t keys, size_t bucket_cells_limit, 
         plan.total_cell_flags_bytes = cellFlagsBytes(cells);
         const size_t base = state.cell_flag_bytes.load(std::memory_order_relaxed);
         flags_increase = plan.total_cell_flags_bytes > base ? plan.total_cell_flags_bytes - base : 0;
-        /// A `RIGHT` or `FULL` join keeps the rows that its `ON` condition filters out, and the rows with a `NULL` key in the merged
-        /// null map of its keys, see `finishStoredBlock`: a new `PaddedPODArray` of the rows of each block, with its padding.
+        /// Each block can retain two padded masks for unmatched rows, one for its `ON` filter and one for merged null keys.
         if (isRightOrFull(kind))
         {
             constexpr size_t padding = ColumnUInt8::Container::pad_left + ColumnUInt8::Container::pad_right;
@@ -3527,7 +3468,6 @@ HashJoin::RoundPlan HashJoin::withOldBuffers(RoundPlan plan, size_t workers, boo
     }
     else if (const size_t buckets = table.roundBuckets())
     {
-        /// Estimate one old buffer per worker from the mean bucket size.
         if (table.keys() && JoinSpillBudget::mul(plan.bucket_cells, buckets) > table.bufferSizeInCells())
             plan.transient_bytes = JoinSpillBudget::mul(workers, table.bufferBytes() / buckets);
     }
@@ -3579,7 +3519,7 @@ bool HashJoin::tryFreezeMapsForProbing(BuildRound & round)
 bool HashJoin::canRunRepeatedRounds() const
 {
     const auto & table = *data->tables.front();
-    /// A set map still drops each block that brings no new key. See `finishPartitionedBlocks`.
+    /// Even when a set needs blocks for replay, it can drop blocks that add no keys.
     return table_join->oneDisjunct() && !needUsedFlagsForPerRightTableRow(table_join)
         && (table.holds<MapsSet>() || (table.holds<MapsOne>() && !any_take_last_row));
 }
@@ -3597,19 +3537,19 @@ void HashJoin::helpRepeatedRounds()
     if (!state.round_running.load(std::memory_order_relaxed))
         return;
 
-    size_t helped_round = 0;
+    size_t helped_step = 0;
     std::unique_lock lock(state.round_mutex);
     while (state.round_running.load(std::memory_order_relaxed))
     {
         BuildRound * round = state.published_round;
-        if (!round || state.published_rounds == helped_round)
+        if (!round || state.published_steps == helped_step)
         {
-            /// The stream that runs the round notifies when it publishes the round and when it clears `round_running`.
+            /// A new step or the end of the round wakes the helpers.
             state.round_cv.wait(lock);
             continue;
         }
 
-        helped_round = state.published_rounds;
+        helped_step = state.published_steps;
         ++round->helpers;
         lock.unlock();
         /// The stream that runs the round frees it only after its last helper leaves.
@@ -3694,7 +3634,7 @@ void HashJoin::runRepeatedRound(bool checked, bool publish)
                 {
                     std::lock_guard round_lock(state.round_mutex);
                     state.published_round = round.get();
-                    ++state.published_rounds;
+                    ++state.published_steps;
                     state.round_cv.notify_all();
                 }
                 SCOPE_EXIT({
@@ -3706,7 +3646,7 @@ void HashJoin::runRepeatedRound(bool checked, bool publish)
             }
             else
                 insertRoundBlocks(*round);
-        } while (round->nextClause(state, data->tables.size()));
+        } while (round->startNextStep(state, data->tables.size()));
     }
 
     updatePeakBuildBytes(getTotalByteCount());
@@ -4038,7 +3978,6 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     state.cell_flag_bytes.store(
         std::max(state.cell_flag_bytes.load(std::memory_order_relaxed), plan.total_cell_flags_bytes), std::memory_order_relaxed);
 
-    /// Keep the table plan even when there is no room for batching.
     size_t required = plan.bytes();
     size_t cell_bytes = JoinSpillBudget::add(table.bufferBytes(), plan.table_bytes_increase);
     if (multiple_clauses && buckets)
@@ -4086,8 +4025,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     if (checked)
     {
         round.extra_growth = std::min(room, spill_room) - round.extra_scatter_bytes;
-        /// Limit speculative requests so one worker cannot take every worker's first chunk.
-        /// A single row can still request the next chunk from the shared budget.
+        /// Limit speculative growth per worker. A single row can still request a larger chunk.
         round.arena_slice_limit = JoinSpillBudget::add(plan.arena_bytes, round.extra_growth) / round.max_workers;
     }
 
@@ -4145,27 +4083,67 @@ JoinPartitionedBuild::BuildTask::BuildTask(HashJoin & join_, HashJoin::BuildRoun
     , worker(worker_)
     , clause(round.clause)
     , key_names(join.table_join->getClauses()[clause].key_names_right)
-    , settings(round.insertSettings(join))
+    , settings{
+        .any_take_last_row = join.anyTakeLastRow(),
+        .enable_software_prefetch = join.enableSoftwarePrefetch(),
+        .must_keep_right_blocks = join.mustKeepRightBlocks(),
+        .check_spill_budget = round.checked,
+        .asof_type = join.getAsofType(),
+        .asof_inequality = join.getAsofInequality()}
     , arena_slice_limit(round.arena_slice_limit)
 {
 }
 
-void JoinPartitionedBuild::BuildTask::checkBeforeInsert() const { round.checkBeforeInsert(); }
-
-void JoinPartitionedBuild::BuildTask::addBytes(size_t bytes, bool buffers)
+void JoinPartitionedBuild::BuildTask::checkBeforeInsert() const
 {
-    if (buffers)
-    {
-        if (bytes)
-            join.data->addPooledBytes(join.data->bucket_bytes, join.data->table_reserve, bytes);
-    }
-    else if (bytes || arena_reservation)
-        join.settleArenaBytes(std::exchange(arena_reservation, {}), bytes);
+    if (round.query_status)
+        round.query_status->checkTimeLimit();
+    fiu_do_on(FailPoints::hash_join_throw_before_round_block_insert, {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before inserting a block in a hash join round");
+    });
+}
+
+void JoinPartitionedBuild::BuildTask::addBucketBytes(size_t bytes)
+{
+    if (bytes)
+        join.data->addPooledBytes(join.data->bucket_bytes, join.data->table_reserve, bytes);
 }
 
 bool JoinPartitionedBuild::BuildTask::reserveArena(size_t bytes)
 {
-    return bytes <= arena_reservation || join.reserveArenaBytes(round, arena_reservation, bytes);
+    if (bytes <= arena_reservation)
+        return true;
+
+    /// Leave the pool untouched if the budget refuses the rest of the request.
+    const auto & data = join.data;
+    std::lock_guard lock(round.arena_growth_mutex);
+    const size_t needed = bytes - arena_reservation;
+    const size_t pooled = std::min(needed, data->arena_reserve.load(std::memory_order_relaxed));
+    const size_t extra = needed - pooled;
+    if (extra)
+    {
+        /// The workload reservation already covers the table plan. Reserving growth here
+        /// would count allocated buckets again through the query tracker.
+        if (extra > round.extra_growth
+            || tryAcquireForSpill(*data->budget, extra, /*bytes_to_keep_free=*/0, extra) != SpillAcquireResult::Acquired)
+            return false;
+        round.extra_growth -= extra;
+    }
+    data->arena_reserve.fetch_sub(pooled, std::memory_order_relaxed);
+    arena_reservation = bytes;
+    return true;
+}
+
+void JoinPartitionedBuild::BuildTask::settleArenaBytes(size_t grown)
+{
+    const auto & data = join.data;
+    const size_t reserved = std::exchange(arena_reservation, 0);
+    if (reserved > grown)
+        data->arena_reserve.fetch_add(reserved - grown, std::memory_order_relaxed);
+    if (const size_t charged = std::min(grown, reserved))
+        data->addChargedBytes(data->bucket_bytes, charged);
+    if (grown > reserved)
+        data->addPooledBytes(data->bucket_bytes, data->arena_reserve, grown - reserved);
 }
 
 bool JoinPartitionedBuild::BuildTask::exhausted() const { return join.data->budget->exhausted(); }
@@ -4359,7 +4337,7 @@ size_t HashJoin::beginNextBuildStep(SpillCheck spill_check, bool refusal_frees_m
             return state.last_round->max_workers;
         case DelayedBuild::Stage::LastRound:
         {
-            if (state.last_round->nextClause(state, data->tables.size()))
+            if (state.last_round->startNextStep(state, data->tables.size()))
                 return state.last_round->max_workers;
             /// Before the close erases the blocks that the tables do not refer to.
             updatePeakBuildBytes(getTotalByteCount());
@@ -4416,7 +4394,6 @@ void HashJoin::clearWaitingBlocks(size_t stream)
 
 void HashJoin::onBuildPhaseFinish()
 {
-    /// Without `JoinBuildCoordinatorTransform` the caller runs all the steps on its own thread.
     while (beginNextBuildStep())
         runBuildStep(/*stream=*/0);
 

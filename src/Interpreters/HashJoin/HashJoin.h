@@ -172,13 +172,6 @@ public:
 template <typename... Args>
 using JoinMapBucket = JoinBucket<HashMapTable<Args...>>;
 
-struct BuildResult
-{
-    bool all_values_unique = true;
-    /// A bucket exceeded its fill limit or the worker could not reserve arena growth.
-    bool capacity_limit_reached = false;
-};
-
 /** Data structure for implementation of hash JOIN.
   * It is a hash table: keys -> rows of joined ("right") table.
   *
@@ -1142,9 +1135,6 @@ private:
     void logShrinkingStoredBlocks(size_t total_bytes_in_join, Int64 current_memory_usage) const;
     /// Replaces the columns of `stored_block` with copies that fit their rows, but keeps the null maps of the nullable columns.
     void shrinkStoredBlock(StoredBlock & stored_block);
-    /// Extend the worker's reservation before an insert. Unspent bytes go back to the round.
-    bool reserveArenaBytes(BuildRound & round, size_t & reserved, size_t bytes);
-    void settleArenaBytes(size_t reserved, size_t grown);
     /// Erases a stored block that nothing refers to from the list of `build_stream`, and its bytes from the counts.
     /// `joined`: its rows took part in the join.
     void dropStoredBlock(BuildStreamData & build_stream, StoredBlocksList::iterator stored, bool joined = true);
@@ -1193,8 +1183,7 @@ private:
         size_t reserved_bytes = 0;
         /// The old buffers that the inserts hold while they resize a bucket, see `withOldBuffers`.
         size_t transient_bytes = 0;
-        /// The growth of the arenas: the row-list nodes of the repeated keys of `MapsAll` and the copies of new string keys. The
-        /// inserts of a round that checks the spill budget take it before they reserve more, see `reserveArenaBytes`.
+        /// Checked inserts use this reservation for duplicate rows and string keys before asking for more space.
         size_t arena_bytes = 0;
 
         [[nodiscard]] size_t bytes() const;
@@ -1231,7 +1220,7 @@ private:
     /// With `publish`, the other streams help a round of several workers, see `helpRepeatedRounds`. Call under the exclusive
     /// lock of `DelayedBuild`, and with `publish` with `DelayedBuild::round_running` claimed.
     void runRepeatedRound(bool checked, bool publish);
-    /// While a repeated round runs, helps each published clause once and waits between clauses.
+    /// Helps each published step of a repeated round once and waits between steps.
     /// Returns when no round runs. Call without the lock of `DelayedBuild`, which the stream that runs the round holds.
     void helpRepeatedRounds();
     /// Moves the waiting blocks of every build stream into a new round. Call under the exclusive lock of `DelayedBuild`.
@@ -1245,7 +1234,6 @@ private:
     /// arena growth after insertion. Refusal sets `DelayedBuild::round_refused` before any insert.
     /// A planning exception returns the blocks to their streams.
     bool openRound(BuildRound & round, bool checked, bool refusal_frees_memory = true);
-    /// Each participating query thread scatters whole blocks and inserts into exclusively owned partitions.
     void insertRoundBlocks(BuildRound & round);
     void finishPartitionedBlocks(BuildRound & round);
     /// Shrinks the kept blocks of this round and earlier rounds that still need it.

@@ -262,6 +262,13 @@ struct SharedBuild
     void markReadyAndUnlock(size_t lock_index, std::unique_lock<std::mutex> lock);
 };
 
+struct BuildResult
+{
+    bool all_values_unique = true;
+    /// A bucket refused growth, the spill budget ran out or an arena reservation failed.
+    bool capacity_limit_reached = false;
+};
+
 struct BuildWorker
 {
     BuildWorker(SharedBuild & build_, size_t worker_index_);
@@ -294,7 +301,16 @@ private:
     void waitForSpaceOrPartition(size_t bytes_needed);
 };
 
-/// A task borrows one clause's table and one worker's arena for the round.
+struct InsertSettings
+{
+    bool any_take_last_row;
+    bool enable_software_prefetch;
+    bool must_keep_right_blocks;
+    bool check_spill_budget;
+    std::optional<TypeIndex> asof_type;
+    ASOFJoinInequality asof_inequality;
+};
+
 struct BuildTask
 {
     BuildTask(HashJoin & join_, HashJoin::BuildRound & round_, size_t worker_);
@@ -306,12 +322,11 @@ struct BuildTask
     size_t worker;
     size_t clause;
     const Names & key_names;
-    HashJoinTable::InsertSettings settings;
+    InsertSettings settings;
     size_t arena_slice_limit;
-    size_t arena_reservation = 0;
 
     void checkBeforeInsert() const;
-    void addBytes(size_t bytes, bool buffers);
+    void addBucketBytes(size_t bytes);
     bool reserveArena(size_t bytes);
     [[nodiscard]] bool exhausted() const;
 
@@ -319,6 +334,10 @@ struct BuildTask
     BuildResult run();
 
 private:
+    size_t arena_reservation = 0;
+
+    void settleArenaBytes(size_t grown);
+
     template <HashJoin::Type type, typename Maps, Locator locator>
     BuildResult runTyped();
 };

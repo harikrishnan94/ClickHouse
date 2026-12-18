@@ -237,7 +237,6 @@ public:
     /// Moves out the arenas that hold memory. They are freed when the caller drops the result.
     std::vector<std::unique_ptr<Arena>> releaseArenas();
 
-    /// Rows of a stored block to include in the key sketch.
     struct SketchRows
     {
         const ColumnRawPtrs & key_columns;
@@ -246,18 +245,7 @@ public:
         const JoinCommon::JoinMask & join_mask;
     };
 
-    /// Settings shared by the workers inserting a clause.
-    struct InsertSettings
-    {
-        bool any_take_last_row;
-        bool enable_software_prefetch;
-        bool must_keep_right_blocks;
-        bool check_spill_budget;
-        std::optional<TypeIndex> asof_type;
-        ASOFJoinInequality asof_inequality;
-    };
-
-    /// Each bucket's first writer allocates `cells`. A zero reservation allows unrestricted growth.
+    /// With zero `cells`, the bucket grows as keys arrive. Zero `reserved_cells` allows unrestricted growth.
     void setRoundBucketSize(size_t cells, bool robin_hood, size_t reserved_cells)
     {
         round_cells = cells;
@@ -295,8 +283,8 @@ public:
     /// The fill above which an insert of a round grows a bucket of `cells` cells, in the Robin Hood mode if `robin_hood`.
     size_t roundMaxFillPercent(size_t cells, bool robin_hood) const
     {
-        return robin_hood || robinHoodBucket(cells) ? HashJoin::JoinTwoLevelHashTableGrower::robin_hood_max_fill_percent
-                                                    : round_max_fill_percent;
+        using Grower = HashJoin::JoinTwoLevelHashTableGrower;
+        return robin_hood || robinHoodBucket(cells) ? Grower::robin_hood_max_fill_percent : Grower::round_max_fill_percent;
     }
 
     /// The buckets that a round sizes, 0 for a map that has all its cells from the start.
@@ -572,7 +560,7 @@ private:
     static constexpr size_t min_arena_chunk_bytes = 64 * 1024;
     static constexpr size_t max_arena_chunk_bytes = 4 * 1024 * 1024;
     size_t arena_chunk_bytes = 0;
-    static constexpr size_t round_max_fill_percent = HashJoin::JoinTwoLevelHashTableGrower::round_max_fill_percent;
+
     struct BucketState
     {
         JoinGrowthStop stop;

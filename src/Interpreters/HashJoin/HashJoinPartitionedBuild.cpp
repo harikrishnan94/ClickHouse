@@ -73,8 +73,7 @@ std::optional<InputBatch> BuildWorker::claimInputBatch()
             const size_t retained = retained_bytes + layout.retainedBytes(rows, source_rows);
             const size_t output = layout.maxOutputBytes(batch.rows + rows);
 
-            /// Only the first block can borrow another worker's share. The plan checked that
-            /// even the largest block fits. Counts in the histogram must fit in `UInt32`.
+            /// The first block can exceed one worker's share because the plan covers the largest block.
             if (end != first
                 && (output > per_worker_bytes || retained > build.retained_bytes_per_worker
                     || batch.rows + rows > std::numeric_limits<UInt32>::max()))
@@ -172,7 +171,7 @@ std::optional<PartitionToInsert> BuildWorker::takeReadyPartition()
         return std::nullopt;
 
     std::lock_guard lock(build.queue_locks[*chosen].mutex);
-    /// All queues have the same record size. Compare row counts under this one lock.
+    /// All queues use the same record size, so row counts also rank them by bytes.
     size_t ready = 0;
     size_t partition = *chosen;
     size_t largest_rows = 0;
@@ -238,10 +237,7 @@ struct WaitingWorker
 
 bool SharedBuild::hasReadyPartition() const
 {
-    for (const auto & ready : queue_ready)
-        if (ready.load())
-            return true;
-    return false;
+    return std::ranges::any_of(queue_ready, [](const auto & ready) { return ready.load(); });
 }
 
 void BuildWorker::waitForSpaceOrPartition(size_t bytes_needed)
@@ -261,7 +257,7 @@ void SharedBuild::startStep()
 
 void SharedBuild::finishScattering(size_t blocks_scattered)
 {
-    if (blocks_scattered && unpublished_blocks.fetch_sub(blocks_scattered) == blocks_scattered)
+    if (unpublished_blocks.fetch_sub(blocks_scattered) == blocks_scattered)
         wakeup.notify();
 }
 
@@ -454,10 +450,10 @@ size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
     const size_t minimum = bytes();
     const size_t limit = JoinSpillBudget::add(minimum, available);
     size_t upper = std::min({total_output_bytes, target, limit});
-    if (!available || upper <= output_capacity || block_count / worker_count < 2)
+    if (upper <= output_capacity || block_count / worker_count < 2)
         return 0;
 
-    /// Keys and routing information stay live for a whole batch. Charge their growth along with the extra output.
+    /// A larger batch also retains more keys and partition IDs.
     const auto retained = [&](size_t output)
     {
         const size_t rows = output / worker_count / layout.record_bytes;

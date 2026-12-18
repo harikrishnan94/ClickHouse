@@ -398,7 +398,7 @@ struct BatchOperations final : BuildWorker::Operations
         worker.publishDestinations();
     }
 
-    /// Shrink the prefix until the arena can hold it. If even one row cannot fit, spill the round.
+    /// Refuse the round only if the worker cannot reserve arena space for a single row.
     size_t reserveRows(const char * data, size_t rows) const
     {
         constexpr bool stores_lists = std::is_same_v<Maps, HashJoin::MapsAll>;
@@ -436,7 +436,7 @@ struct BatchOperations final : BuildWorker::Operations
         }();
         /// Charge the initial resize and later growth, even on a refusal or exception.
         const size_t old_bytes = map.getBufferSizeInBytes();
-        SCOPE_EXIT({ task.addBytes(map.getBufferSizeInBytes() - old_bytes, /*buffers=*/true); });
+        SCOPE_EXIT({ task.addBucketBytes(map.getBufferSizeInBytes() - old_bytes); });
         const JoinGrowthStop & stop = task.table.prepareBucket(map, partition.index);
         if (stop.growth_refused)
             return false;
@@ -498,11 +498,11 @@ BuildResult BuildTask::runTyped()
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
     Operations operations(*this, map, prefetch_threshold);
 
-    /// A worker reuses its arena reservation across all batches of this clause.
+    /// Settle the arena once per task, including on a refusal or exception.
     SCOPE_EXIT({
         if (operations.counts.inserted_keys)
             table.num_keys.fetch_add(operations.counts.inserted_keys, std::memory_order_relaxed);
-        addBytes(operations.arena.allocatedBytes() - operations.arena_before, /*buffers=*/false);
+        settleArenaBytes(operations.arena.allocatedBytes() - operations.arena_before);
     });
 
     auto result = build_worker.run(*this, operations);

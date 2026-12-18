@@ -18,9 +18,6 @@ using namespace DB::JoinPartitionedBuild;
 namespace
 {
 
-/// Mirror `HashJoinTable::round_max_fill_percent` for a pre-sized bucket with linear probing.
-constexpr size_t round_max_fill_percent = 75;
-
 struct KeyStores
 {
     VectorWithMemoryTracking<size_t> rows;
@@ -60,7 +57,7 @@ void checkRingMatchesSequential(
     const auto prepare = [&](Map & map, JoinGrowthStop & stop)
     {
         map.getGrower().setRobinHoodMode(test.robin_hood_mode, nullptr);
-        map.resizeWithMaxFill(test.cells, round_max_fill_percent, /*robin_hood=*/false);
+        map.resizeWithMaxFill(test.cells, HashJoin::JoinTwoLevelHashTableGrower::round_max_fill_percent, /*robin_hood=*/false);
         map.getGrower().growth_stop = &stop;
     };
     prepare(ring_map, ring_stop);
