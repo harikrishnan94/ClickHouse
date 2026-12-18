@@ -108,71 +108,53 @@ void BuildWorker::allocateDestinations(InputBatch & batch)
         batch.reserved_output_bytes -= bytes;
         destinations[partition] = buffer;
         cursors[partition] = buffer->data();
-        destination_masks[build.lockFor(partition)] |= build.bitFor(partition);
+        has_destinations[build.lockFor(partition)] = 1;
     }
 }
 
-size_t SharedBuild::firstPartition(size_t lock_index, PartitionMask mask) const noexcept
+void SharedBuild::markReadyAndUnlock(size_t lock_index, std::unique_lock<std::mutex> lock)
 {
-    return lock_index + queue_lock_count * static_cast<size_t>(std::countr_zero(mask));
-}
+    if (queue_ready[lock_index].load(std::memory_order_relaxed))
+        return;
 
-void SharedBuild::updateReadyBit(size_t partition) noexcept
-{
-    const auto & queue = queues[partition];
-    auto & queues_under_lock = queue_locks[lockFor(partition)];
-    const PartitionMask bit = bitFor(partition);
-
-    if (queue.has_writer || !queue.first)
-        queues_under_lock.ready &= ~bit;
-    else
-        queues_under_lock.ready |= bit;
-}
-
-void SharedBuild::publishStatusAndUnlock(size_t lock_index, std::unique_lock<std::mutex> & lock)
-{
-    auto & queues_under_lock = queue_locks[lock_index];
-    const bool ready = queues_under_lock.ready != 0;
-    const bool was_ready = std::exchange(queues_under_lock.was_ready, ready);
-    if (was_ready != ready)
-        queue_ready[lock_index].store(ready);
-
+    queue_ready[lock_index].store(true);
     lock.unlock();
-    if (!was_ready && ready)
-        wakeup.notify();
+    wakeup.notify();
 }
 
 void BuildWorker::publishDestinations()
 {
-    for (size_t offset = 0; offset < build.queue_lock_count; ++offset)
+    for (size_t offset = 0; offset < build.worker_count; ++offset)
     {
-        const size_t lock_index = (worker_index + offset) % build.queue_lock_count;
-        PartitionMask partitions = destination_masks[lock_index];
-        if (!partitions)
+        const size_t lock_index = (worker_index + offset) % build.worker_count;
+        if (!std::exchange(has_destinations[lock_index], 0))
             continue;
 
         std::unique_lock lock(build.queue_locks[lock_index].mutex);
-        while (partitions)
+        bool ready = false;
+        for (size_t partition = lock_index; partition < destinations.size(); partition += build.worker_count)
         {
-            const size_t partition = build.firstPartition(lock_index, partitions);
-            build.queues[partition].append(std::exchange(destinations[partition], nullptr));
-            build.updateReadyBit(partition);
-            partitions &= partitions - 1;
+            if (Buffer * buffer = std::exchange(destinations[partition], nullptr))
+            {
+                auto & queue = build.queues[partition];
+                queue.append(buffer);
+                ready |= !queue.has_writer;
+            }
         }
-        destination_masks[lock_index] = 0;
-        build.publishStatusAndUnlock(lock_index, lock);
+        if (ready)
+            build.markReadyAndUnlock(lock_index, std::move(lock));
     }
 }
 
 std::optional<size_t> BuildWorker::chooseQueueLock() const
 {
-    for (size_t index = worker_index; index < build.queue_lock_count; index += build.worker_count)
-        if (build.queue_ready[index].load())
-            return index;
+    if (build.queue_ready[worker_index].load())
+        return worker_index;
 
-    for (size_t offset = 0; offset < build.queue_lock_count; ++offset)
+    /// Rotate the starting point for stealing so that idle workers spread across groups.
+    for (size_t offset = 0; offset < build.worker_count; ++offset)
     {
-        const size_t index = (start_search_at + offset) % build.queue_lock_count;
+        const size_t index = (start_search_at + offset) % build.worker_count;
         if (build.queue_ready[index].load())
             return index;
     }
@@ -188,19 +170,30 @@ std::optional<PartitionToInsert> BuildWorker::takeReadyPartition()
     if (!chosen)
         return std::nullopt;
 
-    auto & queues_under_lock = build.queue_locks[*chosen];
-    std::unique_lock lock(queues_under_lock.mutex);
-    const auto ready = queues_under_lock.ready;
+    std::lock_guard lock(build.queue_locks[*chosen].mutex);
+    /// All queues have the same record size. Compare row counts under this one lock.
+    size_t ready = 0;
+    size_t partition = *chosen;
+    size_t largest_rows = 0;
+    for (size_t index = *chosen; index < build.queues.size(); index += build.worker_count)
+    {
+        const auto & queue = build.queues[index];
+        if (queue.has_writer || !queue.first)
+            continue;
+        ++ready;
+        if (queue.rows > largest_rows)
+        {
+            largest_rows = queue.rows;
+            partition = index;
+        }
+    }
     if (!ready)
         return std::nullopt; /// Another thread got there first. Both wait paths recheck.
+    if (ready == 1)
+        build.queue_ready[*chosen].store(false);
 
-    const size_t partition = build.firstPartition(*chosen, ready);
-    auto & queue = build.queues[partition];
-    const auto detached = std::exchange(queue, PartitionQueue{.has_writer = true});
-    build.updateReadyBit(partition);
-    start_search_at = (*chosen + 1) % build.queue_lock_count;
-    build.publishStatusAndUnlock(*chosen, lock);
-
+    const auto detached = std::exchange(build.queues[partition], PartitionQueue{.has_writer = true});
+    start_search_at = (*chosen + 1) % build.worker_count;
     return std::optional<PartitionToInsert>(std::in_place, build, partition, detached.first, detached.rows);
 }
 
@@ -217,9 +210,10 @@ PartitionToInsert::~PartitionToInsert()
 
     const size_t lock_index = build.lockFor(index);
     std::unique_lock lock(build.queue_locks[lock_index].mutex);
-    build.queues[index].has_writer = false;
-    build.updateReadyBit(index);
-    build.publishStatusAndUnlock(lock_index, lock);
+    auto & queue = build.queues[index];
+    queue.has_writer = false;
+    if (queue.first)
+        build.markReadyAndUnlock(lock_index, std::move(lock));
 }
 
 namespace
@@ -243,8 +237,8 @@ struct WaitingWorker
 
 bool SharedBuild::hasReadyPartition() const
 {
-    for (size_t lock_index = 0; lock_index < queue_lock_count; ++lock_index)
-        if (queue_ready[lock_index].load())
+    for (const auto & ready : queue_ready)
+        if (ready.load())
             return true;
     return false;
 }
@@ -424,17 +418,11 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
     temporary_bytes_per_worker = std::max(temporary_bytes_per_worker, layout.temporaryBytes(source_rows));
 }
 
-size_t Plan::queueLockCount(size_t workers) const
-{
-    return std::max(workers, (layout.partition_count + 63) / 64);
-}
-
 size_t Plan::fixedBytes(size_t workers, size_t retained_per_worker) const
 {
-    const size_t locks = queueLockCount(workers);
     const size_t per_partition = sizeof(UInt32) + sizeof(char *) + sizeof(Buffer *);
-    const size_t per_worker = layout.partition_count * per_partition + locks * sizeof(PartitionMask);
-    const size_t queues = layout.partition_count * sizeof(PartitionQueue) + locks * (sizeof(QueueLock) + sizeof(std::atomic<bool>));
+    const size_t per_worker = layout.partition_count * per_partition + workers * sizeof(UInt8);
+    const size_t queues = layout.partition_count * sizeof(PartitionQueue) + workers * (sizeof(QueueLock) + sizeof(std::atomic<bool>));
     const size_t marks = referencedBlockCount() * sizeof(UInt8);
     const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks + queues + workers * per_worker;
     const size_t retained = std::min(total_retained_bytes, JoinSpillBudget::mul(workers, retained_per_worker));
@@ -505,14 +493,13 @@ size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
 
 SharedBuild::SharedBuild(const Plan & plan, const std::atomic<bool> & cancelled_, Wakeup & wakeup_)
     : layout(plan.layout)
-    , queue_lock_count(plan.queueLockCount(plan.worker_count))
     , worker_count(plan.worker_count)
     , max_blocks_per_batch(plan.max_blocks_per_batch)
     , retained_bytes_per_worker(plan.retained_bytes_per_worker)
     , output_capacity(plan.output_capacity)
     , queues(layout.partition_count)
-    , queue_locks(queue_lock_count)
-    , queue_ready(queue_lock_count)
+    , queue_locks(worker_count)
+    , queue_ready(worker_count)
     , first_block_no(plan.first_block_no)
     , referenced_blocks(plan.referencedBlockCount())
     , unpublished_blocks(plan.block_count)
@@ -537,7 +524,7 @@ BuildWorker::BuildWorker(SharedBuild & build_, size_t worker_index_)
     , rows_per_partition(build.layout.partition_count)
     , cursors(build.layout.partition_count)
     , destinations(build.layout.partition_count)
-    , destination_masks(build.queue_lock_count)
+    , has_destinations(build.worker_count)
 {
 }
 

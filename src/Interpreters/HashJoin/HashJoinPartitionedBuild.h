@@ -18,8 +18,6 @@ namespace DB::JoinPartitionedBuild
 struct BuildTask;
 struct SharedBuild;
 
-using PartitionMask = UInt64;
-
 /// Scattered string views borrow the input columns until all partitions finish inserting.
 struct InputBlock
 {
@@ -156,7 +154,6 @@ struct Plan
     Plan(const HashJoinTable & table, size_t workers, size_t block_count, size_t key_columns, bool keep_blocks);
     void addBlock(UInt32 block_no, size_t rows, size_t source_rows);
     [[nodiscard]] size_t referencedBlockCount() const { return track_referenced_blocks ? last_block_no - first_block_no + 1 : 0; }
-    [[nodiscard]] size_t queueLockCount(size_t workers) const;
     [[nodiscard]] size_t fixedBytes(size_t workers, size_t retained_per_worker) const;
     [[nodiscard]] size_t minimumBytes() const;
     [[nodiscard]] size_t bytes() const;
@@ -219,12 +216,10 @@ struct PartitionQueue
     void append(Buffer * buffer) noexcept;
 };
 
-/// One lock covers at most 64 queues. Each bit names a partition under this lock.
+/// Each worker prefers one group of partitions, all protected by the same lock.
 struct alignas(64) QueueLock
 {
     std::mutex mutex;
-    PartitionMask ready{};
-    bool was_ready{};
 };
 
 struct SharedBuild
@@ -233,7 +228,6 @@ struct SharedBuild
     ~SharedBuild();
 
     const Layout layout;
-    const size_t queue_lock_count;
     const size_t worker_count;
     const size_t max_blocks_per_batch;
     const size_t retained_bytes_per_worker;
@@ -261,11 +255,8 @@ struct SharedBuild
     void finishScattering(size_t blocks_scattered);
     [[nodiscard]] bool hasReadyPartition() const;
     bool waitForMorePartitions();
-    [[nodiscard]] size_t lockFor(size_t partition) const noexcept { return partition % queue_lock_count; }
-    [[nodiscard]] PartitionMask bitFor(size_t partition) const noexcept { return PartitionMask{1} << (partition / queue_lock_count); }
-    [[nodiscard]] size_t firstPartition(size_t lock_index, PartitionMask mask) const noexcept;
-    void updateReadyBit(size_t partition) noexcept;
-    void publishStatusAndUnlock(size_t lock_index, std::unique_lock<std::mutex> & lock);
+    [[nodiscard]] size_t lockFor(size_t partition) const noexcept { return partition % worker_count; }
+    void markReadyAndUnlock(size_t lock_index, std::unique_lock<std::mutex> lock);
 };
 
 struct BuildWorker
@@ -280,7 +271,7 @@ struct BuildWorker
     VectorWithMemoryTracking<UInt32> rows_per_partition;
     VectorWithMemoryTracking<char *> cursors;
     VectorWithMemoryTracking<Buffer *> destinations;
-    VectorWithMemoryTracking<PartitionMask> destination_masks;
+    VectorWithMemoryTracking<UInt8> has_destinations;
 
     struct Operations
     {
