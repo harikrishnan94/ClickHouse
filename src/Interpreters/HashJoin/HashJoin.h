@@ -45,6 +45,7 @@ class HashJoinTable;
 namespace JoinPartitionedBuild
 {
 struct BuildTask;
+struct Plan;
 }
 
 namespace JoinStuff
@@ -1238,6 +1239,7 @@ private:
     /// Moves the blocks of `round` from index `from` on back to the waiting blocks of their streams, in the order they came,
     /// and counts them as waiting again. Call when a round throws, while no other worker inserts its blocks.
     void giveBackBlocks(BuildRound & round, size_t from);
+    JoinPartitionedBuild::Plan planScatter(const BuildRound & round) const;
     /// Plan under the exclusive lock of `DelayedBuild`. Checked rounds reserve table and arena growth
     /// against the spill budget, available query memory and any workload limit. Unchecked rounds charge
     /// arena growth after insertion. Refusal sets `DelayedBuild::round_refused` before any insert.

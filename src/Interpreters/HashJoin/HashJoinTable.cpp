@@ -352,37 +352,6 @@ size_t HashJoinTable::plannedCells(size_t cells) const
     return total;
 }
 
-size_t HashJoinTable::largestBufferBytesBelow(size_t cells, size_t count) const
-{
-    /// Bucket capacities are powers of two. Count by capacity to avoid sorting the buffers.
-    std::array<size_t, 64> buckets_by_degree{};
-    std::visit([&](const auto & maps_)
-    {
-        maps_.visit(key_type, [&]<typename Table>(const std::shared_ptr<Table> & table)
-        {
-            if constexpr (!is_partitioned_fixed_table<Table>)
-            {
-                for (const auto & bucket : table->impls)
-                {
-                    const size_t capacity = bucket.getBufferSizeInCells();
-                    if (capacity && capacity < cells)
-                        ++buckets_by_degree[std::countr_zero(capacity)];
-                }
-            }
-        });
-    }, maps);
-
-    size_t total = 0;
-    for (size_t degree = buckets_by_degree.size(); degree && count;)
-    {
-        --degree;
-        const size_t taken = std::min(count, buckets_by_degree[degree]);
-        total += taken * (1uz << degree);
-        count -= taken;
-    }
-    return total * cellSize();
-}
-
 size_t HashJoinTable::grownBucketCells(size_t keys) const
 {
     if (roundBuckets() == 1)

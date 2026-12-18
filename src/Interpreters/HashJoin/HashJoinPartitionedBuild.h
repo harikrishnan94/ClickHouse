@@ -156,14 +156,15 @@ struct Plan
     Plan(const HashJoinTable & table, size_t workers, size_t block_count, size_t key_columns, bool keep_blocks);
     void addBlock(UInt32 block_no, size_t rows, size_t source_rows);
     [[nodiscard]] size_t referencedBlockCount() const { return track_referenced_blocks ? last_block_no - first_block_no + 1 : 0; }
-    [[nodiscard]] size_t fixedBytes() const;
-    [[nodiscard]] size_t bytes() const { return JoinSpillBudget::add(fixedBytes(), output_capacity); }
+    [[nodiscard]] size_t queueLockCount(size_t workers) const;
+    [[nodiscard]] size_t fixedBytes(size_t workers, size_t retained_per_worker) const;
+    [[nodiscard]] size_t minimumBytes() const;
+    [[nodiscard]] size_t bytes() const;
     void useSingleBlocks(size_t query_room);
     [[nodiscard]] size_t extendForBatching(size_t available, size_t cell_bytes);
 
     Layout layout;
     size_t worker_count;
-    size_t queue_lock_count;
     size_t block_count;
     size_t max_blocks_per_batch = 1;
     size_t output_capacity = 0;
@@ -174,6 +175,7 @@ struct Plan
     size_t total_retained_bytes = 0;
     size_t temporary_bytes_per_worker = 0;
     bool track_referenced_blocks;
+    bool can_batch = true;
     UInt32 first_block_no = std::numeric_limits<UInt32>::max();
     UInt32 last_block_no = 0;
 };

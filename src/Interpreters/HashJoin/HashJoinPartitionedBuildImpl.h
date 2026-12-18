@@ -398,8 +398,7 @@ struct BatchOperations final : BuildWorker::Operations
         worker.publishDestinations();
     }
 
-    /// Reserve arena growth for a prefix of the buffer. A single row may exceed the slice
-    /// limit, but still needs a reservation. Zero tells the caller to spill the whole round.
+    /// Shrink the prefix until the arena can hold it. If even one row cannot fit, spill the round.
     size_t reserveRows(const char * data, size_t rows) const
     {
         constexpr bool stores_lists = std::is_same_v<Maps, HashJoin::MapsAll>;

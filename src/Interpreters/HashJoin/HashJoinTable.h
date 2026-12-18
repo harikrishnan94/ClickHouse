@@ -231,7 +231,7 @@ public:
     /// Only one worker may use an arena at a time.
     Arena & arena(size_t worker) { return *arenas[worker]; }
     size_t arenaBytes() const;
-    /// Sets the size up to which the arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
+    /// Sets the size up to which arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
     void setArenaChunkBytes(size_t bytes);
     size_t arenaChunkBytes() const { return arena_chunk_bytes; }
     /// Moves out the arenas that hold memory. They are freed when the caller drops the result.
@@ -304,9 +304,6 @@ public:
 
     /// Existing buckets can be larger than the size chosen for this round.
     size_t plannedCells(size_t cells) const;
-    /// During a resize, up to `count` writers can still hold the buffers being replaced.
-    size_t largestBufferBytesBelow(size_t cells, size_t count) const;
-
     static constexpr size_t min_round_keys = 128;
     /// Cells reached by growing from `min_round_keys`. Zero if the bucket ends in Robin Hood mode.
     size_t grownBucketCells(size_t keys) const;

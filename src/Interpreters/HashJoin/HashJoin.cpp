@@ -628,7 +628,7 @@ struct HashJoin::BuildRound
     size_t clause = 0;
     std::unique_ptr<JoinPartitionedBuild::SharedBuild> scatter;
     JoinSpillBudgetPtr scatter_budget;
-    size_t temporary_bytes = 0;
+    size_t extra_scatter_bytes = 0;
 
     ~BuildRound()
     {
@@ -639,7 +639,7 @@ struct HashJoin::BuildRound
     void releaseScatter()
     {
         scatter.reset();
-        if (const size_t bytes = std::exchange(temporary_bytes, 0))
+        if (const size_t bytes = std::exchange(extra_scatter_bytes, 0))
             scatter_budget->release(bytes);
     }
 
@@ -1914,7 +1914,10 @@ bool HashJoin::reserveArenaBytes(BuildRound & round, size_t & reserved, size_t b
     const size_t extra = needed - pooled;
     if (extra)
     {
-        if (extra > round.extra_growth || !round.tryReserve(*data->budget, extra, extra))
+        /// The workload already holds the table plan. Asking it for growth here would count
+        /// allocated buckets twice, once in the plan and once in the query tracker.
+        if (extra > round.extra_growth
+            || tryAcquireForSpill(*data->budget, extra, /*bytes_to_keep_free=*/0, extra) != SpillAcquireResult::Acquired)
             return false;
         round.extra_growth -= extra;
     }
@@ -3517,8 +3520,12 @@ HashJoin::RoundPlan HashJoin::withOldBuffers(RoundPlan plan, size_t workers, boo
         const size_t bytes = JoinSpillBudget::mul(plan.bucket_cells / 2, table.cellSize());
         plan.transient_bytes = std::min(plan.table_bytes_increase, JoinSpillBudget::mul(bytes, workers));
     }
-    else if (plan.bucket_cells)
-        plan.transient_bytes = table.largestBufferBytesBelow(plan.bucket_cells, workers);
+    else if (const size_t buckets = table.roundBuckets())
+    {
+        /// Estimate one old buffer per worker from the mean bucket size.
+        if (table.keys() && JoinSpillBudget::mul(plan.bucket_cells, buckets) > table.bufferSizeInCells())
+            plan.transient_bytes = JoinSpillBudget::mul(workers, table.bufferBytes() / buckets);
+    }
     return plan;
 }
 
@@ -3839,6 +3846,43 @@ void HashJoin::giveBackBlocks(BuildRound & round, size_t from)
     round.blocks.resize(from);
 }
 
+JoinPartitionedBuild::Plan HashJoin::planScatter(const BuildRound & round) const
+{
+    const auto & table = *data->tables.front();
+    /// Hashing a shared `Dynamic` or `JSON` value can materialize a column. An aggregate state can
+    /// allocate during serialization. Neither has a fixed scratch bound for a scatter batch.
+    const auto needs_unbounded_scratch = [&](const auto & key)
+    {
+        return key.second->hasDynamicStructure() || hasAggregateFunctionType(right_table_keys.getByName(key.first).type);
+    };
+    const bool hashed = table.type() == Type::two_level_hashed || table.type() == Type::hashed;
+    size_t key_columns = 0;
+    for (const auto & clause : table_join->getClauses())
+        key_columns = std::max(key_columns, clause.key_names_right.size());
+    JoinPartitionedBuild::Plan scatter_plan(table, round.max_workers, round.blocks.size(), key_columns, mustKeepRightBlocks());
+    scatter_plan.can_batch = !hashed || std::ranges::none_of(round.blocks.front().waiting.key_columns, needs_unbounded_scratch);
+    if (hashed && scatter_plan.can_batch)
+    {
+        /// All blocks have the same column types, so the first block suffices for sizing scratch space.
+        auto & scratch = scatter_plan.layout.hash_scratch_bytes;
+        ColumnRawPtrs columns;
+        columns.reserve(key_columns);
+        for (const auto & clause : table_join->getClauses())
+        {
+            columns.clear();
+            for (const auto & name : clause.key_names_right)
+                columns.push_back(round.blocks.front().waiting.key_columns.at(name).get());
+            scratch = std::max(scratch, ColumnsHashing::Hash128ManyRows::maxScratchBytes(columns));
+        }
+    }
+    for (const auto & block : round.blocks)
+    {
+        const auto & waiting = block.waiting;
+        scatter_plan.addBlock(waiting.stored->block_no, waiting.selector.size(), waiting.join_masks.front().getSize());
+    }
+    return scatter_plan;
+}
+
 bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_memory)
 {
     auto & state = *delayed;
@@ -3870,64 +3914,13 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     const bool unlimited = data->budget->isUnlimited();
     const bool multiple_clauses = !table_join->oneDisjunct();
 
-    /// Hashing a shared `Dynamic` or `JSON` value can materialize a column. An aggregate state can
-    /// allocate during serialization. Neither has a fixed scratch bound for a scatter batch.
-    const auto needs_unbounded_scratch = [&](const auto & key)
-    {
-        return key.second->hasDynamicStructure() || hasAggregateFunctionType(right_table_keys.getByName(key.first).type);
-    };
-    const bool hashed = table.type() == Type::two_level_hashed || table.type() == Type::hashed;
-    const bool can_batch = !hashed || std::ranges::none_of(round.blocks.front().waiting.key_columns, needs_unbounded_scratch);
-    size_t key_columns = 0;
-    for (const auto & clause : table_join->getClauses())
-        key_columns = std::max(key_columns, clause.key_names_right.size());
-    JoinPartitionedBuild::Plan scatter_plan(table, round.max_workers, round.blocks.size(), key_columns, mustKeepRightBlocks());
+    auto scatter_plan = planScatter(round);
     const size_t requested_workers = scatter_plan.worker_count;
     round.max_workers = requested_workers;
-    if (hashed && can_batch)
-    {
-        /// All blocks have the same column types, so the first block suffices for sizing scratch space.
-        auto & scratch = scatter_plan.layout.hash_scratch_bytes;
-        ColumnRawPtrs columns;
-        columns.reserve(key_columns);
-        for (const auto & clause : table_join->getClauses())
-        {
-            columns.clear();
-            for (const auto & name : clause.key_names_right)
-                columns.push_back(round.blocks.front().waiting.key_columns.at(name).get());
-            scratch = std::max(scratch, ColumnsHashing::Hash128ManyRows::maxScratchBytes(columns));
-        }
-    }
-    for (const auto & block : round.blocks)
-    {
-        const auto & waiting = block.waiting;
-        scatter_plan.addBlock(waiting.stored->block_no, waiting.selector.size(), waiting.join_masks.front().getSize());
-    }
-
     const size_t query_room = getQueryRoom();
-    /// Reserve the first chunk for every worker before any map allocations become visible
-    /// to the workload tracker. For a growing arena, also allow for a partially filled last chunk.
-    size_t arena_slack = 0;
-    const bool workload = round.query_status && round.query_status->getMemoryReservation();
-    size_t first_chunk = 0;
-    if (checked && (table.holds<MapsAll>() || state.copies_keys_to_arena))
-    {
-        for (size_t worker = 0; worker < round.max_workers; ++worker)
-        {
-            const size_t chunk = table.arena(worker).estimateGrowthMemory(2, 2 * sizeof(RowRefList::Batch));
-            arena_slack = JoinSpillBudget::add(arena_slack, chunk);
-            /// The serial insert uses arena zero whichever stream opened the round.
-            if (worker == 0)
-                first_chunk = chunk;
-        }
-    }
-
-    const auto limit_by_spill_budget = [&](size_t room)
-    {
-        const size_t used = data->budget->getUsed();
-        const size_t limit = data->budget->getLimit();
-        return std::min(room, used < limit ? limit - used - 1 : 0);
-    };
+    /// One whole block must fit under the query and workload limits. Its working memory
+    /// does not count against the spill threshold and never requires an extra reservation.
+    const size_t minimum_workspace = scatter_plan.minimumBytes();
 
     RoundPlan plan = withOldBuffers(planRound(keys), round.max_workers);
     const size_t max_bytes_in_join = table_join->sizeLimits().max_bytes;
@@ -3959,22 +3952,14 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         {
             if (grows_with_keys(candidate))
                 candidate = withOldBuffers(candidate, round.max_workers, /*grows_with_keys=*/true);
-            if (round.max_workers > 1)
-            {
-                const size_t last_chunks = JoinSpillBudget::mul(table.arenaChunkBytes(), round.max_workers);
-                const size_t slack = std::max(arena_slack, std::min(last_chunks, candidate.arena_bytes));
-                const size_t bytes = JoinSpillBudget::add(candidate.bytes(), slack);
-                if (round.tryReserve(*data->budget, bytes, bytes, bytes_to_keep_free))
-                {
-                    candidate.arena_bytes = JoinSpillBudget::add(candidate.arena_bytes, slack);
-                    arena_slack = slack;
-                    return true;
-                }
-            }
-
-            if (workload)
-                candidate.arena_bytes = std::max(candidate.arena_bytes, first_chunk);
-            return round.tryReserve(*data->budget, candidate.bytes(), candidate.bytes(), bytes_to_keep_free);
+            const size_t bytes = candidate.bytes();
+            if (JoinSpillBudget::add(JoinSpillBudget::add(bytes, bytes_to_keep_free), minimum_workspace) > query_room)
+                return false;
+            if (!round.tryReserve(*data->budget, bytes, bytes, bytes_to_keep_free))
+                return false;
+            /// No blocks arrive during the round. The old buffers need room only during resize.
+            data->budget->release(candidate.transient_bytes);
+            return true;
         };
         /// The sparser tables only make lookups faster, so they are taken only with room for them twice: the round keeps the
         /// slack that its inserts may need.
@@ -4026,10 +4011,10 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
         /// Without a budget the round takes the sparser tables if the memory limits have room for them twice, as with a budget.
         /// Otherwise it takes the smaller tables, if there are any, when its tables do not fit. The inserts may still fail at
         /// the memory limit.
-        const size_t room = getQueryRoom();
-        if (sparser && JoinSpillBudget::add(sparser->bytes(), sparser->bytes()) <= room)
+        const size_t table_room = query_room > minimum_workspace ? query_room - minimum_workspace : 0;
+        if (sparser && JoinSpillBudget::add(sparser->bytes(), sparser->bytes()) <= table_room)
             plan = *sparser;
-        else if (plan.bytes() > room)
+        else if (plan.bytes() > table_room)
             if (const auto smaller = planWithSmallerBuckets(keys, plan))
                 plan = withOldBuffers(*smaller, round.max_workers);
     }
@@ -4039,8 +4024,6 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
             round.reserveGrowth(plan.bytes());
         data->budget->acquireUnchecked(plan.reserved_bytes);
     }
-    round.scatter_budget = data->budget;
-    round.temporary_bytes = checked ? plan.transient_bytes : 0;
 
     /// The end of the round releases what its inserts leave of the table, arena and merged null map reserves, see `closeRound`.
     data->table_reserve.fetch_add(plan.table_bytes_increase, std::memory_order_relaxed);
@@ -4051,10 +4034,9 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     state.cell_flag_bytes.store(
         std::max(state.cell_flag_bytes.load(std::memory_order_relaxed), plan.total_cell_flags_bytes), std::memory_order_relaxed);
 
-    /// The table plan is independent of the space for batching. Every worker can process a single
-    /// block using ordinary query memory, even when the spill budget has no room for extra buffers.
+    /// Keep the table plan even when there is no room for batching.
     size_t required = plan.bytes();
-    size_t cell_bytes = JoinSpillBudget::mul(table.plannedCells(plan.bucket_cells), table.cellSize());
+    size_t cell_bytes = JoinSpillBudget::add(table.bufferBytes(), plan.table_bytes_increase);
     if (multiple_clauses && buckets)
     {
         required = std::max(required, state.estimated_next_round_bytes.load(std::memory_order_relaxed));
@@ -4068,23 +4050,41 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     const size_t room = query_room > required ? query_room - required : 0;
     scatter_plan.useSingleBlocks(room);
     round.max_workers = scatter_plan.worker_count;
-    if (can_batch && room > scatter_plan.bytes())
+    const size_t used = data->budget->getUsed();
+    const size_t limit = data->budget->getLimit();
+    const size_t spare = room > scatter_plan.bytes() ? room - scatter_plan.bytes() : 0;
+    size_t available = std::min(spare, used < limit ? limit - used - 1 : 0);
+    if (scatter_plan.can_batch && available)
     {
-        const size_t available = limit_by_spill_budget(room - scatter_plan.bytes());
-        const size_t extra = scatter_plan.extendForBatching(available, cell_bytes);
-        if (extra && round.tryReserve(*data->budget, extra, extra))
+        /// Batching must leave space for a worker's first arena request and for the unused
+        /// tail of its last chunk. Only actual arena requests draw on this space.
+        size_t keep_free = plan.transient_bytes;
+        if (checked && (table.holds<MapsAll>() || state.copies_keys_to_arena))
         {
-            round.temporary_bytes = JoinSpillBudget::add(round.temporary_bytes, extra);
+            size_t first_chunks = 0;
+            for (size_t worker = 0; worker < round.max_workers; ++worker)
+                first_chunks = JoinSpillBudget::add(first_chunks, table.arena(worker).estimateGrowthMemory(2, 2 * sizeof(RowRefList::Batch)));
+            const size_t last_chunks = JoinSpillBudget::mul(table.arenaChunkBytes(), round.max_workers);
+            keep_free = JoinSpillBudget::add(keep_free, std::max(first_chunks, std::min(last_chunks, plan.arena_bytes)));
+        }
+
+        auto batched = scatter_plan;
+        const size_t extra = available > keep_free ? batched.extendForBatching(available - keep_free, cell_bytes) : 0;
+        if (extra && round.tryReserve(*data->budget, extra, extra, keep_free))
+        {
+            scatter_plan = batched;
+            available -= extra;
+            round.scatter_budget = data->budget;
+            round.extra_scatter_bytes = extra;
             ProfileEvents::increment(ProfileEvents::HashJoinBuildScatterReservedBytes, extra);
         }
-        else if (extra)
-            scatter_plan.useSingleBlocks(room);
     }
     if (checked)
     {
-        round.extra_growth = room > scatter_plan.bytes() ? room - scatter_plan.bytes() : 0;
-        const size_t outside_plan = limit_by_spill_budget(workload ? 0 : round.extra_growth);
-        round.arena_slice_limit = JoinSpillBudget::add(outside_plan, arena_slack) / round.max_workers;
+        round.extra_growth = available;
+        /// Limit speculative requests so one worker cannot take every worker's first chunk.
+        /// A single row can still request the next chunk from the shared budget.
+        round.arena_slice_limit = JoinSpillBudget::add(plan.arena_bytes, available) / round.max_workers;
     }
 
     round.scatter = std::make_unique<JoinPartitionedBuild::SharedBuild>(scatter_plan, state.stop, state.scatter_wakeup);
