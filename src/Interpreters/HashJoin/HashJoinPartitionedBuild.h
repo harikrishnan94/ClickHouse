@@ -255,7 +255,7 @@ struct SharedBuild
     void releaseOutput(size_t bytes) noexcept;
     [[nodiscard]] size_t freeBuffer(Buffer * buffer) const noexcept;
     void freeBuffers(Buffer *& first) noexcept;
-    void finishScattering(size_t blocks_scattered);
+    void publishBlocks(size_t count);
     [[nodiscard]] bool hasReadyPartition() const;
     bool waitForMorePartitions();
     [[nodiscard]] size_t lockFor(size_t partition) const noexcept { return partition % worker_count; }

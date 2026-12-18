@@ -184,6 +184,20 @@ void HashJoinTable::setArenaChunkBytes(size_t bytes)
     }
 }
 
+size_t HashJoinTable::arenaGrowthBound(const Arena & arena, size_t bytes) const
+{
+    const size_t remaining = arena.remainingSpaceInCurrentMemoryChunk();
+    if (bytes <= remaining)
+        return 0;
+    /// The chunks before the last hold the rest of the bytes. Each is used up to a tail smaller than one allocation, plus its
+    /// padding, so they take at most 1/16 more than the bytes. The last is at most the chunk size, and while the chunks double it
+    /// is at most twice all the chunks before it. Chunks are whole pages.
+    const size_t more = bytes - remaining;
+    const size_t before_last = more + more / 16;
+    const size_t last = std::min(arena_chunk_bytes, std::max(initial_arena_chunk_bytes, 2 * (arena.allocatedBytes() + before_last)));
+    return before_last + last + static_cast<size_t>(getPageSize());
+}
+
 size_t HashJoinTable::arenaBytes() const
 {
     size_t res = 0;

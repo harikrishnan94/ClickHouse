@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Columns/ColumnLowCardinality.h>
 #include <DataTypes/NullableUtils.h>
 #include <Interpreters/HashJoin/HashJoinPartitionedBuild.h>
 #include <Interpreters/HashJoin/PartitionInsertRing.h>
@@ -8,6 +9,7 @@
 #include <Common/ProfileEvents.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <ranges>
 #include <type_traits>
@@ -47,6 +49,28 @@ void packRange(const ColumnRawPtrs & columns, const Sizes & sizes, size_t begin,
     pack.template operator()<UInt8>();
 }
 
+/// Keep the merged null map alive while the key getter reads this block.
+struct BuildKeyColumns
+{
+    ColumnRawPtrs columns;
+    std::optional<NullMapView> null_map;
+    ColumnPtr null_map_holder;
+    const JoinCommon::JoinMask & mask;
+
+    BuildKeyColumns(const BuildTask & task, const InputBlock & block) : mask(block.join_masks[task.clause])
+    {
+        columns.reserve(task.key_names.size());
+        for (const auto & name : task.key_names)
+            columns.push_back(block.key_columns.at(name).get());
+        null_map_holder = extractNestedColumnsAndNullMap(columns, null_map);
+    }
+
+    const UInt8 * skipRows(PreparedKeyGetter auto & getter) const
+    {
+        return getter.skipOrAllSelected(buildRowSkipData(null_map, mask, getter.skip_buffer));
+    }
+};
+
 constexpr UInt16 skip_partition = std::numeric_limits<UInt16>::max();
 
 template <bool asof, typename Table, typename KeyGetter, typename Key>
@@ -57,16 +81,13 @@ void prepareAndCount(
     const size_t rows = selector.size();
     if (!rows)
         return;
-    ColumnRawPtrs columns;
-    columns.reserve(task.key_names.size());
-    for (const auto & name : task.key_names)
-        columns.push_back(block.key_columns.at(name).get());
 
-    std::optional<NullMapView> null_map;
-    const ColumnPtr null_map_holder = extractNestedColumnsAndNullMap(columns, null_map);
+    const BuildKeyColumns input(task, block);
+    const auto & columns = input.columns;
+    const auto & null_map = input.null_map;
+    const auto & mask = input.mask;
     if constexpr (asof)
         source.asof_column = columns.back();
-    const auto & mask = block.join_masks[task.clause];
     const auto & sizes = task.table.keySizes();
     Arena & arena = task.table.arena(task.worker);
     source.all_rows = selector.isContinuousRange() && !null_map && mask.getKind() == JoinCommon::JoinMask::Kind::AllTrue;
@@ -131,7 +152,7 @@ void prepareAndCount(
         if constexpr (PreparedKeyGetter<KeyGetter>)
         {
             auto getter = createJoinKeyGetter<KeyGetter, asof>(columns, sizes);
-            const auto * skip = getter.skipOrAllSelected(buildRowSkipData(null_map, mask, getter.skip_buffer));
+            const auto * skip = input.skipRows(getter);
             if (!selector.isContinuousRange())
                 skip = getter.skipUnlisted(selector.getIndexes().getData(), 0, mask.getSize(), skip);
             count_chunks([&](size_t begin, size_t end) { getter.buildKeys(begin, end, keys + begin, skip); });
@@ -186,7 +207,74 @@ struct InsertCounts
     size_t inserted_keys = 0;
     size_t emplaced_keys = 0;
     size_t hashed_keys = 0;
+
+    ALWAYS_INLINE void countPackedKey(const UInt128 & key)
+    {
+        ++emplaced_keys;
+        hashed_keys += (key.items[1] & PackedStringJoinKey::hashed_flag) != 0;
+    }
 };
+
+/// Both layouts must store a match before the next emplace can move its cell.
+struct RowStorage
+{
+    Arena & arena;
+    const InsertSettings & settings;
+    InsertCounts & counts;
+
+    /// Returns whether the insert added a key or stored a reference to this block.
+    template <typename Maps>
+    ALWAYS_INLINE bool store(auto & cell, bool inserted, UInt32 block_no, size_t row_no, const IColumn * asof_column) const
+    {
+        using Mapped = typename Maps::MappedType;
+        if constexpr (std::is_same_v<Maps, HashJoin::MapsAsof>)
+        {
+            Mapped * time_series = &cell.getMapped();
+            if (inserted)
+            {
+                time_series = new (time_series) Mapped();
+                *time_series = createAsofRowRef(*settings.asof_type, settings.asof_inequality);
+            }
+            (*time_series)->insert(*asof_column, block_no, row_no);
+        }
+        else if constexpr (std::is_same_v<Maps, HashJoin::MapsOne>)
+        {
+            if (!inserted && !settings.any_take_last_row)
+                return false;
+            new (&cell.getMapped()) Mapped(block_no, row_no);
+        }
+        else if constexpr (std::is_same_v<Maps, HashJoin::MapsAll>)
+        {
+            if (inserted)
+                new (&cell.getMapped()) Mapped(block_no, row_no);
+            else
+            {
+                cell.getMapped().insert(RowRef(block_no, row_no).encode(), arena);
+                counts.all_values_unique = false;
+            }
+        }
+        else
+        {
+            static_assert(std::is_same_v<Maps, HashJoin::MapsSet>);
+            return inserted;
+        }
+        return true;
+    }
+};
+
+inline double averageKeyBytes(const ColumnRawPtrs & columns)
+{
+    double bytes = 0;
+    for (const auto * column : columns)
+    {
+        const IColumn * values = column;
+        if (const auto * low_cardinality = typeid_cast<const ColumnLowCardinality *>(column))
+            values = low_cardinality->getDictionary().getNestedNotNullableColumn().get();
+        if (const size_t rows = values->size())
+            bytes += static_cast<double>(values->byteSize()) / static_cast<double>(rows);
+    }
+    return bytes;
+}
 
 template <HashJoin::Type type, typename Maps, Locator locator, typename Map>
 bool insertRows(
@@ -202,66 +290,29 @@ bool insertRows(
 {
     using Table = JoinMapOf<type, Maps>;
     using Key = typename Table::key_type;
-    using Mapped = typename Maps::MappedType;
     constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
     constexpr bool string_key = std::is_same_v<Key, std::string_view>;
     using Record = KeyAndRowRef<Key, asof, locator>;
     const auto record_at = [data](size_t i) ALWAYS_INLINE { return Record::read(data + i * Record::bytes); };
     const auto key_at = [record_at](size_t i) ALWAYS_INLINE { return record_at(i).key; };
-    [[maybe_unused]] const bool take_last = task.settings.any_take_last_row;
+    const RowStorage storage{arena, task.settings, counts};
     [[maybe_unused]] const UInt32 first_block_no = task.build.first_block_no;
     [[maybe_unused]] UInt8 * const referenced_blocks = task.build.referenced_blocks.data();
-    [[maybe_unused]] Arena * const pool = &arena;
-    [[maybe_unused]] InsertCounts * const counted = &counts;
-    [[maybe_unused]] const auto * asof_settings = &task.settings;
     const auto store = [=](size_t i, typename Map::LookupResult cell, bool inserted) ALWAYS_INLINE
     {
         /// Fixed maps have no size counter. Walking their cells would race with other writers.
         if constexpr (is_partitioned_fixed_table<Map>)
-            counted->inserted_keys += inserted;
-        if constexpr (type == HashJoin::Type::two_level_key_packed_string || type == HashJoin::Type::key_packed_string)
-        {
-            ++counted->emplaced_keys;
-            counted->hashed_keys += (key_at(i).items[1] & PackedStringJoinKey::hashed_flag) != 0;
-        }
+            storage.counts.inserted_keys += inserted;
+        if constexpr (type == HashJoin::Type::two_level_key_packed_string)
+            storage.counts.countPackedKey(key_at(i));
 
-        if constexpr (asof)
+        if constexpr (locator != Locator::None)
         {
             const auto record = record_at(i);
-            Mapped * time_series = &cell->getMapped();
-            if (inserted)
-            {
-                time_series = new (time_series) Mapped();
-                *time_series = createAsofRowRef(*asof_settings->asof_type, asof_settings->asof_inequality);
-            }
-            (*time_series)->insert(*record.asof_column, record.row.blockNo(), record.row.rowNo());
-        }
-        else if constexpr (std::is_same_v<Maps, HashJoin::MapsOne>)
-        {
-            if (inserted || take_last)
-            {
-                const RowRef row = record_at(i).row;
-                new (&cell->getMapped()) Mapped(row);
-                markBlockReferenced(referenced_blocks, row.blockNo() - first_block_no);
-            }
-        }
-        else if constexpr (std::is_same_v<Maps, HashJoin::MapsAll>)
-        {
-            const RowRef row = record_at(i).row;
-            if (inserted)
-                new (&cell->getMapped()) Mapped(row.blockNo(), row.rowNo());
-            else
-            {
-                cell->getMapped().insert(row.encode(), *pool);
-                counted->all_values_unique = false;
-            }
-        }
-        else
-        {
-            static_assert(std::is_same_v<Maps, HashJoin::MapsSet>);
-            if constexpr (locator == Locator::Block)
-                if (inserted)
-                    markBlockReferenced(referenced_blocks, record_at(i).row.blockNo() - first_block_no);
+            const bool referenced = storage.store<Maps>(*cell, inserted, record.row.blockNo(), record.row.rowNo(), record.asof_column);
+            if constexpr (std::is_same_v<Maps, HashJoin::MapsOne> || locator == Locator::Block)
+                if (referenced)
+                    markBlockReferenced(referenced_blocks, record.row.blockNo() - first_block_no);
         }
     };
 
@@ -311,6 +362,7 @@ struct BatchOperations final : BuildWorker::Operations
 {
     using Table = JoinMapOf<type, Maps>;
     using Key = typename Table::key_type;
+    using KeyGetter = typename KeyGetterForType<type, Table>::Type;
     static constexpr bool asof = std::is_same_v<Maps, HashJoin::MapsAsof>;
     using Record = KeyAndRowRef<Key, asof, locator>;
 
@@ -318,7 +370,7 @@ struct BatchOperations final : BuildWorker::Operations
     Table & table;
     const size_t prefetch_threshold;
     Arena & arena = task.table.arena(task.worker);
-    const size_t arena_before = arena.allocatedBytes();
+    size_t arena_before = arena.allocatedBytes();
     InsertCounts counts{};
 
     BatchOperations(BuildTask & task_, Table & table_, size_t prefetch_threshold_)
@@ -328,7 +380,6 @@ struct BatchOperations final : BuildWorker::Operations
 
     void scatter(BuildWorker & worker, InputBatch & batch) override
     {
-        using KeyGetter = typename KeyGetterForType<type, Table>::Type;
         using Source = BlockKeys<KeyGetter, Key>;
         VectorWithMemoryTracking<Source> sources(batch.blocks.size());
         PODArray<UInt16> partition_ids(batch.rows);
@@ -424,20 +475,19 @@ struct BatchOperations final : BuildWorker::Operations
         return 0;
     }
 
-    bool insert(const PartitionToInsert & partition) override
+    bool withBucket(size_t index, const auto & insert_rows)
     {
-        task.checkBeforeInsert();
         auto & map = [&]() -> auto &
         {
             if constexpr (is_partitioned_fixed_table<Table>)
                 return table;
             else
-                return table.impls[partition.index];
+                return table.impls[index];
         }();
         /// Charge the initial resize and later growth, even on a refusal or exception.
         const size_t old_bytes = map.getBufferSizeInBytes();
         SCOPE_EXIT({ task.addBucketBytes(map.getBufferSizeInBytes() - old_bytes); });
-        const JoinGrowthStop & stop = task.table.prepareBucket(map, partition.index);
+        const JoinGrowthStop & stop = task.table.prepareBucket(map, index);
         if (stop.growth_refused)
             return false;
         size_t keys_before = 0;
@@ -448,26 +498,208 @@ struct BatchOperations final : BuildWorker::Operations
                 counts.inserted_keys += map.size() - keys_before;
         });
 
-        const bool prefetch = task.settings.enable_software_prefetch && map.getBufferSizeInBytes() > prefetch_threshold;
-        const bool use_ring = prefetch && partition.rows >= insert_ring_min_rows;
-        for (Buffer * buffer = partition.first; buffer; buffer = buffer->next)
-        {
-            size_t limit = max_insert_rows;
-            for (size_t begin = 0; begin < buffer->row_count;)
-            {
-                const char * data = buffer->data() + begin * Record::bytes;
-                const size_t rows = reserveRows(data, std::min<size_t>(buffer->row_count - begin, limit));
-                if (!rows || !insertRows<type, Maps, locator>(map, stop, task, arena, data, rows, prefetch, use_ring, counts))
-                    return false;
-                if (task.build.stopped())
-                    return true;
+        return insert_rows(map, stop);
+    }
 
-                begin += rows;
-                /// Bound rescans of string lengths when only a short prefix fits.
-                limit = std::min(max_insert_rows, 2 * rows);
-            }
+    /// A single bucket has one writer. Its selector is already in insertion order, so the key getter
+    /// can prepare the block in place and reuse its keys for prefetch and emplace.
+    template <bool row_list>
+    NO_INLINE bool insertKeys(
+        KeyGetter & getter,
+        InputBlock & block,
+        const BuildKeyColumns & input,
+        const UInt8 * skip,
+        const JoinGrowthStop * growth_stop,
+        size_t begin,
+        size_t size)
+    {
+        static_assert(Table::NUM_BUCKETS == 1);
+        /// Copy cheap getters so the loop need not reload them after `RowRefList::insert`.
+        std::conditional_t<std::is_trivially_copyable_v<KeyGetter>, KeyGetter, KeyGetter &> key_getter = getter;
+        const auto & selector = block.selector;
+        const auto & mask = input.mask;
+        const auto null_map = input.null_map;
+        const IColumn * asof_column = asof ? input.columns.back() : nullptr;
+        const RowStorage storage{arena, task.settings, counts};
+        const UInt32 block_no = block.block_no;
+        const UInt64 * list = nullptr;
+        size_t first = 0;
+        if constexpr (row_list)
+            list = selector.getIndexes().getData().data() + begin;
+        else
+            first = selector.getRange().first + begin;
+        const auto row_of = [=](size_t i) ALWAYS_INLINE -> size_t
+        {
+            if constexpr (row_list)
+                return list[i];
+            else
+                return first + i;
+        };
+
+        constexpr bool prepared = PreparedKeyGetter<KeyGetter>;
+        if constexpr (prepared)
+        {
+            if constexpr (row_list)
+                key_getter.prepareAscendingRows({list, size}, skip);
+            else
+                key_getter.prepareRange({first, first + size}, skip);
         }
+
+        /// Until the first keys are ready, `StorageJoin` can still drop this block on an exception.
+        if (!begin)
+            task.build.publishBlocks(1);
+
+        constexpr bool can_prefetch = join_prefetch_supported<KeyGetter, Table>;
+        auto prefetcher = makeJoinPrefetcher(
+            can_prefetch && shouldUseJoinPrefetch(task.settings.enable_software_prefetch, &table),
+            size,
+            [&](size_t i) ALWAYS_INLINE
+            {
+                if constexpr (can_prefetch)
+                {
+                    const size_t row = row_of(i);
+                    if (!prepared || !skip[row])
+                        table.prefetch(key_getter.getKeyHolder(row, arena));
+                }
+            });
+
+        bool referenced = false;
+        bool skipped_null_key = false;
+        for (size_t i = 0; i < size; ++i)
+        {
+            if constexpr (can_prefetch)
+                prefetcher.prefetchAt(i);
+
+            const size_t row = row_of(i);
+            if constexpr (prepared)
+            {
+                if (skip[row])
+                {
+                    skipped_null_key |= null_map && (*null_map)[row];
+                    continue;
+                }
+            }
+            else
+            {
+                if (null_map && (*null_map)[row])
+                {
+                    skipped_null_key = true;
+                    continue;
+                }
+                if (mask.isRowFiltered(row))
+                    continue;
+            }
+
+            auto result = key_getter.emplaceKey(table, row, arena);
+            const bool inserted = result.isInserted();
+            if constexpr (is_partitioned_fixed_table<Table>)
+                counts.inserted_keys += inserted;
+            if constexpr (type == HashJoin::Type::key_packed_string)
+                counts.countPackedKey(result.getKey());
+            referenced |= storage.store<Maps>(result, inserted, block_no, row, asof_column);
+            if (inserted && growth_stop && unlikely(growth_stop->growth_refused))
+                return false;
+        }
+        block.skipped_null_key |= skipped_null_key;
+        if constexpr (std::is_same_v<Maps, HashJoin::MapsOne> || locator == Locator::Block)
+            if (referenced)
+                task.build.referenced_blocks[block_no - task.build.first_block_no] = 1;
         return true;
+    }
+
+    /// Try the whole block first. Only a refused arena reservation shortens an insert.
+    [[nodiscard]] size_t reserveBlockRows(size_t rows, double key_bytes_per_row) const
+    {
+        constexpr size_t node_bytes
+            = std::is_same_v<Maps, HashJoin::MapsAll> ? sizeof(RowRefList::Batch) + alignof(RowRefList::Batch) - 1 : 0;
+        if (!task.settings.check_spill_budget || (node_bytes == 0 && key_bytes_per_row == 0))
+            return rows;
+
+        const auto arena_bytes = [&](size_t count)
+        {
+            return count * node_bytes + static_cast<size_t>(std::ceil(static_cast<double>(count) * key_bytes_per_row));
+        };
+        const size_t grown = arena.allocatedBytes() - arena_before;
+        while (!task.reserveArena(grown + task.table.arenaGrowthBound(arena, arena_bytes(rows))))
+        {
+            if (rows == 1)
+                return 0;
+            const size_t fit = arena.remainingSpaceInCurrentMemoryChunk() / arena_bytes(1);
+            rows = std::max<size_t>(1, std::min(rows / 2, fit));
+        }
+        return rows;
+    }
+
+    bool insertBlock(InputBlock & block)
+    {
+        task.checkBeforeInsert();
+        const auto & selector = block.selector;
+        if (!selector.size())
+        {
+            task.build.publishBlocks(1);
+            return true;
+        }
+
+        const BuildKeyColumns input(task, block);
+        auto getter = createJoinKeyGetter<KeyGetter, asof>(input.columns, task.table.keySizes(), task.table.keyRange());
+        const UInt8 * skip = nullptr;
+        if constexpr (PreparedKeyGetter<KeyGetter>)
+            skip = input.skipRows(getter);
+
+        double key_bytes_per_row = 0;
+        if constexpr (copiesKeysToArena(type))
+            if (task.settings.check_spill_budget)
+                key_bytes_per_row = averageKeyBytes(input.columns);
+
+        return withBucket(0, [&]([[maybe_unused]] auto & map, [[maybe_unused]] const JoinGrowthStop & stop)
+        {
+            const JoinGrowthStop * growth_stop = nullptr;
+            if constexpr (!is_partitioned_fixed_table<Table>)
+                if (stop.growth_disabled && map.getGrower().overflow(map.size() + selector.size()))
+                    growth_stop = &stop;
+
+            for (size_t begin = 0; begin < selector.size() && !task.build.stopped();)
+            {
+                const size_t size = reserveBlockRows(selector.size() - begin, key_bytes_per_row);
+                if (!size)
+                    return false;
+                const bool inserted = selector.isContinuousRange()
+                    ? insertKeys<false>(getter, block, input, skip, growth_stop, begin, size)
+                    : insertKeys<true>(getter, block, input, skip, growth_stop, begin, size);
+                if (!inserted)
+                    return false;
+                begin += size;
+            }
+            return true;
+        });
+    }
+
+    bool insert(const PartitionToInsert & partition) override
+    {
+        task.checkBeforeInsert();
+        return withBucket(partition.index, [&](auto & map, const JoinGrowthStop & stop)
+        {
+            const bool prefetch = task.settings.enable_software_prefetch && map.getBufferSizeInBytes() > prefetch_threshold;
+            const bool use_ring = prefetch && partition.rows >= insert_ring_min_rows;
+            for (Buffer * buffer = partition.first; buffer; buffer = buffer->next)
+            {
+                size_t limit = max_insert_rows;
+                for (size_t begin = 0; begin < buffer->row_count;)
+                {
+                    const char * data = buffer->data() + begin * Record::bytes;
+                    const size_t rows = reserveRows(data, std::min<size_t>(buffer->row_count - begin, limit));
+                    if (!rows || !insertRows<type, Maps, locator>(map, stop, task, arena, data, rows, prefetch, use_ring, counts))
+                        return false;
+                    if (task.build.stopped())
+                        return true;
+
+                    begin += rows;
+                    /// Bound rescans of string lengths when only a short prefix fits.
+                    limit = std::min(max_insert_rows, 2 * rows);
+                }
+            }
+            return true;
+        });
     }
 };
 
@@ -491,21 +723,41 @@ BuildResult BuildTask::runTyped()
     using Operations = detail::BatchOperations<type, Maps, locator>;
     chassert(Operations::Record::bytes == build.layout.record_bytes);
     auto & map = HashJoinTable::typedMap<type, Maps>(table);
-    BuildWorker build_worker(build, worker);
 
     /// Estimate a worker's cache footprint from this bucket's size and its share of the buckets.
     const size_t partitions_per_worker = (build.layout.partition_count + build.worker_count - 1) / build.worker_count;
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
     Operations operations(*this, map, prefetch_threshold);
 
-    /// Settle the arena once per task, including on a refusal or exception.
+    /// An insert can allocate before it refuses growth or throws.
     SCOPE_EXIT({
         if (operations.counts.inserted_keys)
             table.num_keys.fetch_add(operations.counts.inserted_keys, std::memory_order_relaxed);
         settleArenaBytes(operations.arena.allocatedBytes() - operations.arena_before);
     });
 
-    auto result = build_worker.run(*this, operations);
+    BuildResult result;
+    if constexpr (Operations::Table::NUM_BUCKETS == 1)
+    {
+        for (size_t i = build.first_block; i < build.endBlock() && !build.stopped(); ++i)
+        {
+            const bool inserted = operations.insertBlock(build.blocks[i]);
+            /// The estimate uses average string lengths. Charge actual growth before checking the next block.
+            if (settings.check_spill_budget)
+            {
+                const size_t bytes = operations.arena.allocatedBytes();
+                settleArenaBytes(bytes - operations.arena_before);
+                operations.arena_before = bytes;
+            }
+            if (!inserted || (settings.check_spill_budget && exhausted()))
+            {
+                result.capacity_limit_reached = true;
+                break;
+            }
+        }
+    }
+    else
+        result = BuildWorker(build, worker).run(*this, operations);
     const auto & counts = operations.counts;
     if constexpr (type == HashJoin::Type::two_level_key_packed_string || type == HashJoin::Type::key_packed_string)
     {

@@ -41,6 +41,8 @@ constexpr bool use_offset = true;
 template <typename BaseMethod, typename Mapped>
 struct LowCardinalityKeyGetterForJoin
 {
+    using MappedNonConst = std::remove_const_t<Mapped>;
+    using EmplaceResult = typename BaseMethod::EmplaceResult;
     static constexpr bool has_mapped = !std::is_same_v<Mapped, void>;
     using FindResult = typename BaseMethod::FindResult;
 
@@ -124,6 +126,37 @@ struct LowCardinalityKeyGetterForJoin
     static LowCardinalityKeyGetterForJoin forBuild(const ColumnRawPtrs & columns, const Sizes & sizes)
     {
         return LowCardinalityKeyGetterForJoin(columns, sizes, nullptr, /*cache_lookups=*/false);
+    }
+
+    /// The build can reuse a dictionary hash, but every row must reach the table, including duplicates.
+    template <typename Data>
+    ALWAYS_INLINE EmplaceResult emplaceKey(Data & data, size_t row_, Arena & pool)
+    {
+        /// A plain key (no dictionary) is handled directly by the base method. The build side is
+        /// always LowCardinality, so this branch is only reached when a plain key reaches a build.
+        if (!isLowCardinality())
+            return base.emplaceKey(data, row_, pool);
+
+        const size_t row = getIndexAt(row_);
+
+        auto key_holder = base.getKeyHolder(row, pool);
+
+        typename Data::LookupResult it;
+        bool inserted = false;
+        if (row < saved_hash.size())
+            data.emplace(key_holder, it, inserted, saved_hash[row]);
+        else
+            data.emplace(key_holder, it, inserted);
+
+        if constexpr (has_mapped)
+        {
+            auto & mapped = it->getMapped();
+            if (inserted)
+                new (&mapped) MappedNonConst();
+            return EmplaceResult(mapped, mapped, inserted);
+        }
+        else
+            return EmplaceResult(inserted);
     }
 
     template <typename Data>

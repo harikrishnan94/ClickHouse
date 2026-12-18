@@ -50,7 +50,7 @@ BuildResult BuildWorker::run(const BuildTask & task, Operations & operations)
         if (build.stopped())
             return {};
         operations.scatter(*this, *input);
-        build.finishScattering(input->blocks.size());
+        build.publishBlocks(input->blocks.size());
     }
 }
 
@@ -255,9 +255,9 @@ void SharedBuild::startStep()
     unpublished_blocks.store(endBlock() - first_block, std::memory_order_relaxed);
 }
 
-void SharedBuild::finishScattering(size_t blocks_scattered)
+void SharedBuild::publishBlocks(size_t count)
 {
-    if (unpublished_blocks.fetch_sub(blocks_scattered) == blocks_scattered)
+    if (unpublished_blocks.fetch_sub(count) == count)
         wakeup.notify();
 }
 
@@ -411,6 +411,10 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
 {
     first_block_no = std::min(first_block_no, block_no);
     last_block_no = std::max(last_block_no, block_no);
+    temporary_bytes_per_worker = std::max(temporary_bytes_per_worker, layout.temporaryBytes(source_rows));
+    if (layout.partition_count == 1)
+        return;
+
     const size_t output = layout.maxOutputBytes(rows);
     largest_output_bytes = std::max(largest_output_bytes, output);
     total_output_bytes = JoinSpillBudget::add(total_output_bytes, output);
@@ -419,7 +423,6 @@ void Plan::addBlock(UInt32 block_no, size_t rows, size_t source_rows)
     const size_t retained = layout.retainedBytes(rows, source_rows);
     retained_bytes_per_worker = std::max(retained_bytes_per_worker, retained);
     total_retained_bytes = JoinSpillBudget::add(total_retained_bytes, retained);
-    temporary_bytes_per_worker = std::max(temporary_bytes_per_worker, layout.temporaryBytes(source_rows));
 }
 
 size_t Plan::fixedBytes(size_t workers, size_t retained_per_worker) const
@@ -428,10 +431,11 @@ size_t Plan::fixedBytes(size_t workers, size_t retained_per_worker) const
     const size_t per_worker = layout.partition_count * per_partition + workers * sizeof(UInt8);
     const size_t queues = layout.partition_count * sizeof(PartitionQueue) + workers * (sizeof(QueueLock) + sizeof(std::atomic<bool>));
     const size_t marks = referencedBlockCount() * sizeof(UInt8);
-    const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks + queues + workers * per_worker;
+    const size_t metadata = sizeof(SharedBuild) + block_count * sizeof(InputBlock) + marks;
+    const size_t scheduling = layout.partition_count == 1 ? 0 : queues + workers * per_worker;
     const size_t retained = std::min(total_retained_bytes, JoinSpillBudget::mul(workers, retained_per_worker));
     const size_t scratch = JoinSpillBudget::add(retained, JoinSpillBudget::mul(workers, temporary_bytes_per_worker));
-    return JoinSpillBudget::add(metadata, scratch);
+    return JoinSpillBudget::add(metadata + scheduling, scratch);
 }
 
 size_t Plan::minimumBytes() const
@@ -495,9 +499,9 @@ SharedBuild::SharedBuild(const Plan & plan, const std::atomic<bool> & cancelled_
     , max_blocks_per_batch(plan.max_blocks_per_batch)
     , retained_bytes_per_worker(plan.retained_bytes_per_worker)
     , output_capacity(plan.output_capacity)
-    , queues(layout.partition_count)
-    , queue_locks(worker_count)
-    , queue_ready(worker_count)
+    , queues(layout.partition_count == 1 ? 0 : layout.partition_count)
+    , queue_locks(queues.empty() ? 0 : worker_count)
+    , queue_ready(queue_locks.size())
     , first_block_no(plan.first_block_no)
     , referenced_blocks(plan.referencedBlockCount())
     , available_output_bytes(output_capacity)

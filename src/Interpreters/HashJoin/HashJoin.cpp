@@ -3998,7 +3998,7 @@ bool HashJoin::openRound(BuildRound & round, bool checked, bool refusal_frees_me
     const size_t spill_room = used < limit ? limit - used - 1 : 0;
     const size_t working_bytes = scatter_plan.bytes();
     const size_t available = std::min(room > working_bytes ? room - working_bytes : 0, spill_room);
-    if (available)
+    if (available && scatter_plan.output_capacity)
     {
         /// Extra scatter space must leave room for a worker's first arena request and for the unused
         /// tail of its last chunk. Only actual arena requests draw on this space.
@@ -4185,7 +4185,7 @@ void HashJoin::finishPartitionedBlocks(BuildRound & round)
     /// Spill replays whole blocks, so keep them intact until every clause has finished inserting.
     const auto & scatter = *round.scatter;
     if (scatter.unpublished_blocks.load(std::memory_order_relaxed))
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The partitioned hash join did not scatter all its blocks");
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The hash join did not process all its build blocks");
 
     const bool keep_nulls = data->tables.front()->holds<MapsOne>();
     for (size_t i = 0; i < round.blocks.size(); ++i)

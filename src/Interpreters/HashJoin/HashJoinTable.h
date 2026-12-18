@@ -231,6 +231,8 @@ public:
     /// Only one worker may use an arena at a time.
     Arena & arena(size_t worker) { return *arenas[worker]; }
     size_t arenaBytes() const;
+    /// Extra chunk space for an insert into a single bucket with a spill budget.
+    size_t arenaGrowthBound(const Arena & arena, size_t bytes) const;
     /// Sets the size up to which arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
     void setArenaChunkBytes(size_t bytes);
     size_t arenaChunkBytes() const { return arena_chunk_bytes; }
