@@ -185,7 +185,7 @@ struct Wakeup
     void notify();
 };
 
-/// A worker detaches the current list and owns the partition until it finishes that list.
+/// If the writer leaves `first` non-null, insertion failed and the build must stop.
 struct PartitionToInsert
 {
     SharedBuild & build;
@@ -253,7 +253,6 @@ struct SharedBuild
     void stop() noexcept;
     bool tryReserveOutput(size_t bytes) noexcept;
     void releaseOutput(size_t bytes) noexcept;
-    [[nodiscard]] size_t freeBuffer(Buffer * buffer) const noexcept;
     void freeBuffers(Buffer *& first) noexcept;
     void publishBlocks(size_t count);
     [[nodiscard]] bool hasReadyPartition() const;

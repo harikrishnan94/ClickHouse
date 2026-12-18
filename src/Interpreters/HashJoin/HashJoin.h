@@ -156,7 +156,6 @@ class JoinBucket : public Table
 public:
     using Table::emplaceIfZero;
     using Table::isRobinHood;
-    using Table::Table;
 
     [[nodiscard]] typename Table::cell_type * cells() { return this->buf; }
 
@@ -209,8 +208,8 @@ using JoinMapBucket = JoinBucket<HashMapTable<Args...>>;
   * 1. Build hash table in memory from "right" table.
   * `MapsOne` stores one row per key. `MapsAll` stores every matching row.
   *
-  * Workers scatter whole blocks into partitions and take turns inserting them. Each partition has one writer at a time.
-  * A single-level table has one partition. A fixed table partitions its cells by cache line.
+  * A single bucket takes rows directly from the input blocks. With multiple buckets, workers scatter whole blocks
+  * into partitions. Each partition has one writer at a time. Fixed tables partition their cells by cache line.
   *
   * 2. Process "left" table and join corresponding rows from "right" table by lookups in the map.
   * This is done in joinBlock methods.
@@ -401,8 +400,8 @@ public:
 
     /// The join stores its right blocks as they come. While they come, the build streams may insert the stored blocks of every
     /// stream together when that drops most of them, or when that could reach a size limit of the join, which is checked at the
-    /// end of each round. The last build step inserts the rest the same way. Its workers take the blocks of the first stream
-    /// first, and the blocks of a stream in the order they came, but several workers insert at the same time.
+    /// end of each round. The last round inserts the remaining blocks, one clause per step. Workers claim blocks in stream
+    /// order and in arrival order within each stream, but can finish them out of order.
     bool hasBuildSteps() const override { return true; }
     /// Helps the repeated rounds that run, and returns when none does. Once half of the streams have called it, a store begins
     /// only a round that a store requested, see `repeatedRoundDue`. `tryFreeByEarlyRound` and `insertWaitingBlocks` still begin
@@ -1127,7 +1126,7 @@ private:
     /// The constructor keeps it in `merges_key_null_maps`.
     bool mergesKeyNullMaps(const Names & key_names_right) const;
     /// Record unmatched rows and used flags after all workers have finished with this block.
-    BlockState finishStoredBlock(const WaitingBlock & waiting, size_t stream, bool inserted, bool skipped_null_key);
+    BlockState finishStoredBlock(const WaitingBlock & waiting, size_t stream, bool referenced, bool skipped_null_key);
     /// Whether the stored blocks must shrink, with `total_bytes_in_join` in the join.
     bool shouldShrinkStoredBlocks(size_t total_bytes_in_join) const;
     /// Sets `shrink_blocks`, and logs the start of the shrink if it was not set yet.
@@ -1175,8 +1174,6 @@ private:
         bool robin_hood = false;
         /// The growth of the buffers of the table, beyond `RightTableData::table_reserve`.
         size_t table_bytes_increase = 0;
-        /// The cell-indexed used flags of the table after the round, zero for a join without them.
-        size_t total_cell_flags_bytes = 0;
         /// Merged key null maps and masks for rows filtered out by the `ON` condition.
         size_t merged_null_map_bytes = 0;
         /// Table growth, masks and additional used flags.

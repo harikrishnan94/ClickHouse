@@ -49,7 +49,6 @@ void packRange(const ColumnRawPtrs & columns, const Sizes & sizes, size_t begin,
     pack.template operator()<UInt8>();
 }
 
-/// Keep the merged null map alive while the key getter reads this block.
 struct BuildKeyColumns
 {
     ColumnRawPtrs columns;
@@ -185,10 +184,7 @@ void prepareAndCount(
     }
     else
     {
-        if constexpr (requires { KeyGetter::forBuild(columns, sizes); })
-            source.getter.emplace(KeyGetter::forBuild(columns, sizes));
-        else
-            source.getter.emplace(createJoinKeyGetter<KeyGetter, asof>(columns, sizes, task.table.keyRange()));
+        source.getter.emplace(createJoinKeyGetter<KeyGetter, asof>(columns, sizes));
         count_range(0, rows);
     }
 }
@@ -486,23 +482,20 @@ struct BatchOperations final : BuildWorker::Operations
         }();
         /// Charge the initial resize and later growth, even on a refusal or exception.
         const size_t old_bytes = map.getBufferSizeInBytes();
-        SCOPE_EXIT({ task.addBucketBytes(map.getBufferSizeInBytes() - old_bytes); });
-        const JoinGrowthStop & stop = task.table.prepareBucket(map, index);
-        if (stop.growth_refused)
-            return false;
         size_t keys_before = 0;
         if constexpr (!is_partitioned_fixed_table<Table>)
             keys_before = map.size();
         SCOPE_EXIT({
             if constexpr (!is_partitioned_fixed_table<Table>)
                 counts.inserted_keys += map.size() - keys_before;
+            task.addBucketBytes(map.getBufferSizeInBytes() - old_bytes);
         });
 
-        return insert_rows(map, stop);
+        const JoinGrowthStop & stop = task.table.prepareBucket(map, index);
+        return !stop.growth_refused && insert_rows(map, stop);
     }
 
-    /// A single bucket has one writer. Its selector is already in insertion order, so the key getter
-    /// can prepare the block in place and reuse its keys for prefetch and emplace.
+    /// A single bucket can reuse prepared keys for prefetch and insertion without scattering the block.
     template <bool row_list>
     NO_INLINE bool insertKeys(
         KeyGetter & getter,
@@ -607,7 +600,6 @@ struct BatchOperations final : BuildWorker::Operations
         return true;
     }
 
-    /// Try the whole block first. Only a refused arena reservation shortens an insert.
     [[nodiscard]] size_t reserveBlockRows(size_t rows, double key_bytes_per_row) const
     {
         constexpr size_t node_bytes
@@ -729,7 +721,6 @@ BuildResult BuildTask::runTyped()
     const size_t prefetch_threshold = getMinBytesForPrefetchInJoin() * 4 / 5 / partitions_per_worker;
     Operations operations(*this, map, prefetch_threshold);
 
-    /// An insert can allocate before it refuses growth or throws.
     SCOPE_EXIT({
         if (operations.counts.inserted_keys)
             table.num_keys.fetch_add(operations.counts.inserted_keys, std::memory_order_relaxed);

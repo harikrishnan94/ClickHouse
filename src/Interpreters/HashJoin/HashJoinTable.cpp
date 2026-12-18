@@ -487,13 +487,10 @@ void HashJoinTable::sketchKeysTyped(const SketchRows & rows, JoinKeySketch & ske
 
 void HashJoinTable::sketchKeys(const SketchRows & rows, JoinKeySketch & sketch) const
 {
-    std::visit(
-        [&](const auto & maps_)
-        {
-            using Maps = std::decay_t<decltype(maps_)>;
-            dispatchType([&]<Type TYPE>() { sketchKeysTyped<TYPE, Maps>(rows, sketch); });
-        },
-        maps);
+    dispatchMaps([&]<typename Maps>()
+    {
+        dispatchType([&]<Type TYPE>() { sketchKeysTyped<TYPE, Maps>(rows, sketch); });
+    });
 }
 
 /// The keys are reinterpreted signed values, so the range is computed in wrapping unsigned arithmetic.

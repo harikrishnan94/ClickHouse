@@ -42,8 +42,8 @@ template <typename BaseMethod, typename Mapped>
 struct LowCardinalityKeyGetterForJoin
 {
     using MappedNonConst = std::remove_const_t<Mapped>;
-    using EmplaceResult = typename BaseMethod::EmplaceResult;
     static constexpr bool has_mapped = !std::is_same_v<Mapped, void>;
+    using EmplaceResult = typename BaseMethod::EmplaceResult;
     using FindResult = typename BaseMethod::FindResult;
 
     /// Resolving a key needs a dictionary-index lookup; do not advertise it as cheap, which keeps
@@ -74,8 +74,7 @@ struct LowCardinalityKeyGetterForJoin
         return column;
     }
 
-    LowCardinalityKeyGetterForJoin(
-        const ColumnRawPtrs & key_columns, const Sizes & key_sizes, const ColumnsHashing::HashMethodContextPtr &, bool cache_lookups = true)
+    LowCardinalityKeyGetterForJoin(const ColumnRawPtrs & key_columns, const Sizes & key_sizes, const ColumnsHashing::HashMethodContextPtr &)
         : base({getBaseColumn(key_columns[0])}, key_sizes, nullptr)
     {
         /// The build/right key is always LowCardinality (that is why this map was chosen), but the
@@ -87,15 +86,12 @@ struct LowCardinalityKeyGetterForJoin
         if (!low_cardinality_column)
             return;
 
-        size_of_index_type = low_cardinality_column->getSizeOfIndexType();
-        positions = low_cardinality_column->getIndexesPtr().get();
-
-        if (!cache_lookups)
-            return;
-
         const auto & dictionary = low_cardinality_column->getDictionary();
         dictionary_holder = low_cardinality_column->getDictionaryPtr();
         saved_hash = dictionary.tryGetSavedHash();
+        size_of_index_type = low_cardinality_column->getSizeOfIndexType();
+        positions = low_cardinality_column->getIndexesPtr().get();
+
         const size_t dictionary_size = dictionary.getNestedNotNullableColumn()->size();
         visit_cache.assign(dictionary_size, static_cast<UInt8>(0));
         mapped_cache.assign(dictionary_size, static_cast<Mapped *>(nullptr));
@@ -122,13 +118,9 @@ struct LowCardinalityKeyGetterForJoin
         return base.getKeyHolder(isLowCardinality() ? getIndexAt(row) : row, pool);
     }
 
-    /// Scatter only reads the dictionary. It never looks up a key in the probe cache.
-    static LowCardinalityKeyGetterForJoin forBuild(const ColumnRawPtrs & columns, const Sizes & sizes)
-    {
-        return LowCardinalityKeyGetterForJoin(columns, sizes, nullptr, /*cache_lookups=*/false);
-    }
-
-    /// The build can reuse a dictionary hash, but every row must reach the table, including duplicates.
+    /// Build side: every row must be inserted/appended into the real hash-table cell, so there is no
+    /// per-dictionary-index deduplication here (the mapped RowRefList lives in the cell, not behind a
+    /// stable pointer as in aggregation). The dictionary speedup is realized on the probe side only.
     template <typename Data>
     ALWAYS_INLINE EmplaceResult emplaceKey(Data & data, size_t row_, Arena & pool)
     {

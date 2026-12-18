@@ -171,7 +171,6 @@ std::optional<PartitionToInsert> BuildWorker::takeReadyPartition()
         return std::nullopt;
 
     std::lock_guard lock(build.queue_locks[*chosen].mutex);
-    /// All queues use the same record size, so row counts also rank them by bytes.
     size_t ready = 0;
     size_t partition = *chosen;
     size_t largest_rows = 0;
@@ -309,16 +308,11 @@ void SharedBuild::freeBuffers(Buffer *& first) noexcept
     {
         Buffer * buffer = first;
         first = buffer->next;
-        freed_bytes += freeBuffer(buffer);
+        const size_t bytes = layout.bufferBytes(buffer->row_count);
+        deallocateWithMemoryTracking(buffer, bytes);
+        freed_bytes += bytes;
     }
     releaseOutput(freed_bytes);
-}
-
-size_t SharedBuild::freeBuffer(Buffer * buffer) const noexcept
-{
-    const size_t bytes = layout.bufferBytes(buffer->row_count);
-    deallocateWithMemoryTracking(buffer, bytes);
-    return bytes;
 }
 
 bool SharedBuild::tryReserveOutput(size_t bytes) noexcept
@@ -465,7 +459,6 @@ size_t Plan::extendForBatching(size_t available, size_t cell_bytes)
         return extra;
     }
 
-    /// A larger batch also retains more keys and partition IDs.
     const auto retained = [&](size_t output)
     {
         const size_t rows = output / worker_count / layout.record_bytes;
@@ -531,9 +524,9 @@ BuildWorker::BuildWorker(SharedBuild & build_, size_t worker_index_)
 
 BuildWorker::~BuildWorker()
 {
-    for (auto * buffer : destinations)
+    for (auto & buffer : destinations)
         if (buffer)
-            build.releaseOutput(build.freeBuffer(buffer));
+            build.freeBuffers(buffer);
 }
 
 }

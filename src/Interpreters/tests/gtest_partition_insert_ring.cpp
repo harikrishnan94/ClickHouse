@@ -207,7 +207,7 @@ TEST(PartitionInsertRing, MatchesSequentialInsert)
     {
         /// At 75% of 16384 cells, the next distinct key stays in the map but stops the round.
         SCOPED_TRACE("distinct keys, refused growth");
-        VectorWithMemoryTracking<UInt64> distinct_keys(100000);
+        VectorWithMemoryTracking<UInt64> distinct_keys(max_insert_rows);
         iota(distinct_keys.data(), distinct_keys.size(), UInt64{1});
         checkRingMatchesSequential<HashJoin::Type::two_level_key64, HashJoin::MapsOne>(
             distinct_keys, {.cells = 16384, .may_grow = false, .refused_row = 12288});

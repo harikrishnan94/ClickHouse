@@ -110,7 +110,7 @@ struct PartitionInsertPolicy
     }
 };
 
-/// On success, `i` equals `end` or points to the first row that needs Robin Hood insertion.
+/// On success, `i` points to the next unprocessed row or equals `end`.
 /// On growth refusal, return `false` with `i` still pointing to the row just stored.
 template <typename Map, typename KeyAt, typename Store, typename EmplaceRow>
 ALWAYS_INLINE bool insertWithRing(Map & map, size_t & i, size_t end, const KeyAt & key_at, const Store & store, EmplaceRow && emplace_row)

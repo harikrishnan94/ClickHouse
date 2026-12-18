@@ -231,7 +231,7 @@ public:
     /// Only one worker may use an arena at a time.
     Arena & arena(size_t worker) { return *arenas[worker]; }
     size_t arenaBytes() const;
-    /// Extra chunk space for an insert into a single bucket with a spill budget.
+    /// Include alignment padding in `bytes`. The bound assumes each allocation fits in 1/32 of the smallest chunk.
     size_t arenaGrowthBound(const Arena & arena, size_t bytes) const;
     /// Sets the size up to which arena chunks double, see `arena_chunk_bytes`. Call it before the first insert.
     void setArenaChunkBytes(size_t bytes);
